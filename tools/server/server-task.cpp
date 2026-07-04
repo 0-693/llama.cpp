@@ -1462,16 +1462,27 @@ json server_task_result_embd::to_json() {
 }
 
 json server_task_result_embd::to_json_non_oaicompat() {
-    return json {
+    json result = json {
         {"index",     index},
         {"embedding", embedding},
     };
+    if (!embedding_layers.empty()) {
+        json layers = json::array();
+        for (const auto & layer : embedding_layers) {
+            layers.push_back({
+                {"layer",     layer.layer},
+                {"embedding", layer.embedding},
+            });
+        }
+        result.push_back({"layers", layers});
+    }
+    return result;
 }
 
 json server_task_result_embd::to_json_oaicompat() {
     return json {
-        {"index",            index},
-        {"embedding",        embedding[0]},
+        {"index",     index},
+        {"embedding", embedding[0]},
         {"tokens_evaluated", n_tokens},
     };
 }

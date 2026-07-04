@@ -94,6 +94,7 @@ struct task_params {
 
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
+    std::vector<int32_t> embedding_layer_indices;
 
     json format_logit_bias(const std::vector<llama_logit_bias> & logit_bias) const;
     json to_json(bool only_metrics = false) const;
@@ -468,7 +469,13 @@ struct server_task_result_cmpl_partial : server_task_result {
 };
 
 struct server_task_result_embd : server_task_result {
+    struct layer_embedding {
+        int32_t layer;
+        std::vector<std::vector<float>> embedding;
+    };
+
     std::vector<std::vector<float>> embedding;
+    std::vector<layer_embedding> embedding_layers;
 
     int32_t n_tokens;
 

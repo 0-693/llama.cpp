@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <filesystem>
@@ -384,6 +385,15 @@ struct server_slot {
 
     bool can_batch_with(server_slot & other_slot) const {
         GGML_ASSERT(task);
+
+        const bool has_embedding_layers = !task->params.embedding_layer_indices.empty();
+        const bool other_has_embedding_layers = !other_slot.task->params.embedding_layer_indices.empty();
+        if (has_embedding_layers != other_has_embedding_layers) {
+            return false;
+        }
+        if (has_embedding_layers && task->params.embedding_layer_indices != other_slot.task->params.embedding_layer_indices) {
+            return false;
+        }
 
         return task->type == other_slot.task->type && are_lora_equal(lora, other_slot.lora);
     }
@@ -926,6 +936,39 @@ private:
 
     json json_ui_settings = json::object();
 
+    struct embedding_layer_capture {
+        int32_t layer = -1;
+        int64_t n_embd = 0;
+        int64_t n_tokens = 0;
+        std::vector<float> data;
+    };
+
+    struct embedding_layer_slot_layout {
+        int32_t slot_id = -1;
+        int32_t output_offset = 0;
+        int32_t output_count = 0;
+        std::vector<int32_t> layer_token_indices;
+        bool consumed = false;
+    };
+
+    struct embedding_layer_decode_layout {
+        std::vector<int32_t> layers;
+        std::vector<embedding_layer_slot_layout> slots;
+        int32_t raw_tokens = 0;
+        int32_t output_tokens = 0;
+    };
+
+    struct embedding_layer_capture_state {
+        bool active = false;
+        std::vector<int32_t> layers;
+        std::vector<std::string> layer_names;
+        std::vector<embedding_layer_capture> captures;
+        embedding_layer_decode_layout layout;
+        std::string error;
+    };
+
+    embedding_layer_capture_state embedding_layers_capture;
+
     // Necessary similarity of prompt for slot selection
     float slot_prompt_similarity = 0.0f;
 
@@ -936,6 +979,283 @@ private:
     bool sleeping = false;
 
     int64_t t_last_load_progress_ms = 0;
+
+    static bool embedding_layers_eval_callback(ggml_tensor * t, bool ask, void * user_data) {
+        auto * ctx = static_cast<server_context_impl *>(user_data);
+        GGML_ASSERT(ctx != nullptr);
+        return ctx->capture_embedding_layer_tensor(t, ask);
+    }
+
+    bool capture_embedding_layer_tensor(ggml_tensor * t, bool ask) {
+        auto & state = embedding_layers_capture;
+        if (!state.active || t == nullptr || !state.error.empty()) {
+            return false;
+        }
+
+        const char * name = ggml_get_name(t);
+        if (name == nullptr) {
+            return false;
+        }
+
+        int match = -1;
+        for (int i = 0; i < (int) state.layer_names.size(); ++i) {
+            if (state.layer_names[i] == name) {
+                match = i;
+                break;
+            }
+        }
+        if (match < 0) {
+            return false;
+        }
+        if (ask) {
+            return true;
+        }
+
+        append_embedding_layer_tensor(state.captures[match], t);
+        return true;
+    }
+
+    void append_embedding_layer_tensor(embedding_layer_capture & capture, const ggml_tensor * t) {
+        if (!ggml_is_contiguous(t)) {
+            capture_error(string_format("tensor '%s' is not contiguous", ggml_get_name(t)));
+            return;
+        }
+
+        const int64_t n_embd = t->ne[0];
+        if (n_embd <= 0) {
+            capture_error(string_format("tensor '%s' has invalid hidden size %" PRId64, ggml_get_name(t), n_embd));
+            return;
+        }
+
+        const int64_t n_values = ggml_nelements(t);
+        if (n_values % n_embd != 0) {
+            capture_error(string_format("tensor '%s' has incompatible shape", ggml_get_name(t)));
+            return;
+        }
+
+        const int64_t n_tokens = n_values / n_embd;
+        if (capture.n_embd == 0) {
+            capture.n_embd = n_embd;
+        } else if (capture.n_embd != n_embd) {
+            capture_error(string_format("tensor '%s' changed hidden size from %" PRId64 " to %" PRId64,
+                        ggml_get_name(t), capture.n_embd, n_embd));
+            return;
+        }
+
+        std::vector<uint8_t> raw(ggml_nbytes(t));
+        const uint8_t * data = nullptr;
+        if (ggml_backend_buffer_is_host(t->buffer)) {
+            data = static_cast<const uint8_t *>(t->data);
+        } else {
+            ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+            data = raw.data();
+        }
+
+        const size_t offset = capture.data.size();
+        capture.data.resize(offset + (size_t) n_values);
+        switch (t->type) {
+            case GGML_TYPE_F32:
+                {
+                    std::memcpy(capture.data.data() + offset, data, (size_t) n_values * sizeof(float));
+                } break;
+            case GGML_TYPE_F16:
+                {
+                    const auto * values = reinterpret_cast<const ggml_fp16_t *>(data);
+                    ggml_fp16_to_fp32_row(values, capture.data.data() + offset, n_values);
+                } break;
+            case GGML_TYPE_BF16:
+                {
+                    const auto * values = reinterpret_cast<const ggml_bf16_t *>(data);
+                    ggml_bf16_to_fp32_row(values, capture.data.data() + offset, n_values);
+                } break;
+            default:
+                capture.data.resize(offset);
+                capture_error(string_format("tensor '%s' has unsupported type %s", ggml_get_name(t), ggml_type_name(t->type)));
+                return;
+        }
+
+        capture.n_tokens += n_tokens;
+    }
+
+    void capture_error(const std::string & message) {
+        if (embedding_layers_capture.error.empty()) {
+            embedding_layers_capture.error = message;
+        }
+    }
+
+    static std::string embedding_layer_list_to_string(const std::vector<int32_t> & layers) {
+        std::vector<std::string> values;
+        values.reserve(layers.size());
+        for (const int32_t layer : layers) {
+            values.push_back(std::to_string(layer));
+        }
+        return string_join(values, ",");
+    }
+
+    embedding_layer_decode_layout build_embedding_layer_decode_layout(
+            const llama_batch & batch_view,
+            const std::vector<int32_t> & layers) {
+        embedding_layer_decode_layout layout;
+        layout.layers = layers;
+        if (layers.empty()) {
+            return layout;
+        }
+
+        auto get_slot_layout = [&](const int32_t slot_id) -> embedding_layer_slot_layout & {
+            auto it = std::find_if(layout.slots.begin(), layout.slots.end(),
+                [slot_id](const embedding_layer_slot_layout & slot_layout) {
+                    return slot_layout.slot_id == slot_id;
+                });
+            if (it != layout.slots.end()) {
+                return *it;
+            }
+
+            embedding_layer_slot_layout slot_layout;
+            slot_layout.slot_id = slot_id;
+            layout.slots.push_back(std::move(slot_layout));
+            return layout.slots.back();
+        };
+
+        for (int i = 0; i < batch_view.n_tokens; ++i) {
+            if (batch_view.n_seq_id[i] != 1) {
+                throw std::runtime_error("embedding layer capture requires exactly one sequence id per token");
+            }
+
+            const int32_t slot_id = batch_view.seq_id[i][0];
+            auto & slot_layout = get_slot_layout(slot_id);
+
+            if (batch_view.logits[i]) {
+                if (slot_layout.output_count == 0) {
+                    slot_layout.output_offset = layout.output_tokens;
+                }
+                slot_layout.output_count++;
+                layout.output_tokens++;
+            }
+        }
+
+        std::vector<bool> used((size_t) batch_view.n_tokens, false);
+        int32_t n_used = 0;
+        const int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        while (n_used < batch_view.n_tokens) {
+            std::vector<int32_t> seq_ids;
+            for (int32_t i = 0; i < batch_view.n_tokens; ++i) {
+                if (used[(size_t) i]) {
+                    continue;
+                }
+                const int32_t slot_id = batch_view.seq_id[i][0];
+                if (std::find(seq_ids.begin(), seq_ids.end(), slot_id) != seq_ids.end()) {
+                    continue;
+                }
+                seq_ids.push_back(slot_id);
+                if ((int32_t) seq_ids.size() >= n_ubatch) {
+                    break;
+                }
+            }
+            if (seq_ids.empty()) {
+                throw std::runtime_error("embedding layer capture failed to split batch tokens");
+            }
+
+            std::vector<std::vector<int32_t>> indices_by_seq(seq_ids.size());
+            while (((int32_t) indices_by_seq[0].size() + 1) * (int32_t) seq_ids.size() <= n_ubatch) {
+                std::vector<int32_t> next_indices;
+                next_indices.reserve(seq_ids.size());
+                for (const int32_t slot_id : seq_ids) {
+                    int32_t next_index = -1;
+                    for (int32_t i = 0; i < batch_view.n_tokens; ++i) {
+                        if (!used[(size_t) i] && batch_view.seq_id[i][0] == slot_id) {
+                            next_index = i;
+                            break;
+                        }
+                    }
+                    if (next_index < 0) {
+                        next_indices.clear();
+                        break;
+                    }
+                    next_indices.push_back(next_index);
+                }
+                if (next_indices.empty()) {
+                    break;
+                }
+
+                for (size_t seq = 0; seq < next_indices.size(); ++seq) {
+                    const int32_t index = next_indices[seq];
+                    indices_by_seq[seq].push_back(index);
+                    used[(size_t) index] = true;
+                    n_used++;
+                }
+            }
+
+            for (const auto & indices : indices_by_seq) {
+                for (const int32_t index : indices) {
+                    const int32_t src_token = layout.raw_tokens;
+                    layout.raw_tokens++;
+                    const int32_t slot_id = batch_view.seq_id[index][0];
+                    if (batch_view.logits[index]) {
+                        get_slot_layout(slot_id).layer_token_indices.push_back(src_token);
+                    }
+                }
+            }
+        }
+
+        return layout;
+    }
+
+    void begin_embedding_layer_capture(const embedding_layer_decode_layout & layout) {
+        auto & state = embedding_layers_capture;
+        if (layout.layers.empty() || layout.output_tokens <= 0) {
+            state.active = false;
+            return;
+        }
+
+        state = embedding_layer_capture_state();
+        state.layers = layout.layers;
+        state.layout = layout;
+        state.layer_names.reserve(state.layers.size());
+        state.captures.reserve(state.layers.size());
+        for (const int32_t layer : state.layers) {
+            state.layer_names.push_back(string_format("l_out-%d", layer));
+            auto & capture = state.captures.emplace_back();
+            capture.layer = layer;
+        }
+        state.active = true;
+
+        SRV_INF("embedding_layers_decode slots=%zu output_tokens=%d layers=%s\n",
+                state.layout.slots.size(), state.layout.output_tokens, embedding_layer_list_to_string(state.layers).c_str());
+    }
+
+    void end_embedding_layer_capture() {
+        embedding_layers_capture.active = false;
+    }
+
+    embedding_layer_slot_layout * find_embedding_layer_slot_layout(int32_t slot_id) {
+        for (auto & slot_layout : embedding_layers_capture.layout.slots) {
+            if (slot_layout.slot_id == slot_id) {
+                return &slot_layout;
+            }
+        }
+        return nullptr;
+    }
+
+    bool embedding_layer_capture_consumed() const {
+        for (const auto & slot_layout : embedding_layers_capture.layout.slots) {
+            if (!slot_layout.consumed) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    struct embedding_layer_capture_guard {
+        server_context_impl & ctx;
+
+        embedding_layer_capture_guard(server_context_impl & ctx, const embedding_layer_decode_layout & layout) : ctx(ctx) {
+            ctx.begin_embedding_layer_capture(layout);
+        }
+
+        ~embedding_layer_capture_guard() {
+            ctx.end_embedding_layer_capture();
+        }
+    };
 
     void destroy() {
         spec.reset();
@@ -1007,6 +1327,8 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        params_base.cb_eval = embedding_layers_eval_callback;
+        params_base.cb_eval_user_data = this;
         params_base.n_outputs_max = server_n_outputs_max(params_base);
 
         const bool has_mmproj = !params.mmproj.path.empty();
@@ -2225,6 +2547,74 @@ private:
             }
 
             res->embedding.emplace_back(embd, embd + n_embd_out);
+        }
+
+        if (!slot.task->params.embedding_layer_indices.empty()) {
+            auto & state = embedding_layers_capture;
+            embedding_layer_slot_layout * slot_layout = find_embedding_layer_slot_layout(slot.id);
+            if (slot_layout == nullptr) {
+                send_error(slot, "embedding layer capture state does not include the current slot");
+                state = embedding_layer_capture_state();
+                return;
+            }
+            if (!state.error.empty()) {
+                send_error(slot, "failed to capture embedding layers: " + state.error);
+                state = embedding_layer_capture_state();
+                return;
+            }
+
+            const int64_t n_tokens = (int64_t) res->embedding.size();
+            if (slot_layout->output_count != n_tokens) {
+                send_error(slot, string_format("embedding layer slot token count is %d, expected %" PRId64,
+                            slot_layout->output_count, n_tokens));
+                state = embedding_layer_capture_state();
+                return;
+            }
+            for (const int32_t layer : slot.task->params.embedding_layer_indices) {
+                auto capture_it = std::find_if(state.captures.begin(), state.captures.end(),
+                    [layer](const embedding_layer_capture & capture) {
+                        return capture.layer == layer;
+                    });
+                if (capture_it == state.captures.end() || capture_it->data.empty()) {
+                    send_error(slot, string_format("failed to capture embedding layer %d", layer));
+                    state = embedding_layer_capture_state();
+                    return;
+                }
+                if (capture_it->n_embd != n_embd_out) {
+                    send_error(slot, string_format("embedding layer %d hidden size is %" PRId64 ", expected %d",
+                                layer, capture_it->n_embd, n_embd_out));
+                    state = embedding_layer_capture_state();
+                    return;
+                }
+                if (capture_it->n_tokens != state.layout.raw_tokens) {
+                    send_error(slot, string_format("embedding layer %d token count is %" PRId64 ", expected %" PRId64,
+                                layer, capture_it->n_tokens, (int64_t) state.layout.raw_tokens));
+                    state = embedding_layer_capture_state();
+                    return;
+                }
+                if ((int64_t) slot_layout->layer_token_indices.size() != n_tokens) {
+                    send_error(slot, string_format("embedding layer slot token index count is %zu, expected %" PRId64,
+                                slot_layout->layer_token_indices.size(), n_tokens));
+                    state = embedding_layer_capture_state();
+                    return;
+                }
+
+                server_task_result_embd::layer_embedding layer_result;
+                layer_result.layer = layer;
+                layer_result.embedding.reserve((size_t) n_tokens);
+                for (int64_t token = 0; token < n_tokens; ++token) {
+                    const int64_t src_token = slot_layout->layer_token_indices[(size_t) token];
+                    const auto begin = capture_it->data.begin() + src_token * n_embd_out;
+                    const auto end   = begin + n_embd_out;
+                    layer_result.embedding.emplace_back(begin, end);
+                }
+                res->embedding_layers.push_back(std::move(layer_result));
+            }
+
+            slot_layout->consumed = true;
+            if (embedding_layer_capture_consumed()) {
+                state = embedding_layer_capture_state();
+            }
         }
 
         SLT_DBG(slot, "%s", "sending embeddings\n");
@@ -3614,6 +4004,13 @@ private:
             n_empty_consecutive = 0;
         }
 
+        std::vector<int32_t> embedding_layer_indices;
+        if (slot_batched != nullptr) {
+            embedding_layer_indices = slot_batched->task->params.embedding_layer_indices;
+        }
+        const embedding_layer_decode_layout embedding_layer_layout =
+            build_embedding_layer_decode_layout(batch_view, embedding_layer_indices);
+        embedding_layer_capture_guard layer_capture_guard(*this, embedding_layer_layout);
         const int ret = llama_decode(ctx_tgt, batch_view);
 
         metrics.on_decoded(slots);
@@ -4955,6 +5352,10 @@ void server_routes::init_routes() {
         return handle_embeddings_impl(req, TASK_RESPONSE_TYPE_NONE);
     };
 
+    this->post_embedding_layers = [this](const server_http_req & req) {
+        return handle_embedding_layers_impl(req);
+    };
+
     this->post_embeddings_oai = [this](const server_http_req & req) {
         return handle_embeddings_impl(req, TASK_RESPONSE_TYPE_OAI_EMBD);
     };
@@ -5316,6 +5717,168 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
     json root = res_type == TASK_RESPONSE_TYPE_OAI_EMBD
         ? format_embeddings_response_oaicompat(body, meta->model_name, responses, use_base64)
         : json(responses);
+    res->ok(root);
+    return res;
+}
+
+std::unique_ptr<server_res_generator> server_routes::handle_embedding_layers_impl(const server_http_req & req) {
+    auto res = create_response();
+    if (!params.embedding) {
+        res->error(format_error_response("This server does not support embeddings. Start it with `--embeddings`", ERROR_TYPE_NOT_SUPPORTED));
+        return res;
+    }
+
+    if (meta->pooling_type != LLAMA_POOLING_TYPE_NONE) {
+        res->error(format_error_response("The /embedding_layers endpoint requires pooling type 'none'", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    const json body = json::parse(req.body);
+    if (!body.contains("content")) {
+        res->error(format_error_response("\"content\" must be provided", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    bool include_final = true;
+    if (body.contains("include_final")) {
+        if (!body.at("include_final").is_boolean()) {
+            res->error(format_error_response("\"include_final\" must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        include_final = body.at("include_final").get<bool>();
+    }
+
+    const int32_t n_layer = llama_model_n_layer(ctx_server.model_tgt);
+    std::vector<int32_t> layer_indices;
+    if (!body.contains("layers")) {
+        res->error(format_error_response("\"layers\" must be provided", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    const json & layers = body.at("layers");
+    if (layers.is_string()) {
+        const std::string value = layers.get<std::string>();
+        if (value != "all") {
+            res->error(format_error_response("\"layers\" string value must be \"all\"", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        layer_indices.reserve((size_t) n_layer);
+        for (int32_t layer = 0; layer < n_layer; ++layer) {
+            layer_indices.push_back(layer);
+        }
+    } else if (layers.is_array()) {
+        layer_indices.reserve(layers.size());
+        for (const json & item : layers) {
+            if (item.is_boolean() || !item.is_number_integer()) {
+                res->error(format_error_response("\"layers\" must contain only integer layer indices", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+
+            const int64_t layer_value = item.get<int64_t>();
+            if (layer_value < 0 || layer_value >= n_layer) {
+                res->error(format_error_response(string_format("layer index %" PRId64 " is out of range [0, %d)",
+                                layer_value, n_layer), ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+
+            const int32_t layer = (int32_t) layer_value;
+            if (std::find(layer_indices.begin(), layer_indices.end(), layer) != layer_indices.end()) {
+                res->error(format_error_response(string_format("duplicate layer index %d", layer), ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            layer_indices.push_back(layer);
+        }
+    } else {
+        res->error(format_error_response("\"layers\" must be an array of integers or \"all\"", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    const bool content_is_array = body.at("content").is_array();
+    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, body.at("content"), true, true);
+    if (tokenized_prompts.empty()) {
+        res->error(format_error_response("Input content cannot be empty", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+    for (const auto & tokens : tokenized_prompts) {
+        if (tokens.empty()) {
+            res->error(format_error_response("Input content cannot be empty", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+    }
+
+    auto & rd = res->rd;
+    {
+        std::vector<server_task> tasks;
+        tasks.reserve(tokenized_prompts.size());
+        for (size_t i = 0; i < tokenized_prompts.size(); ++i) {
+            server_task task = server_task(SERVER_TASK_TYPE_EMBEDDING);
+            task.id     = rd.get_new_id();
+            task.index  = i;
+            task.tokens = std::move(tokenized_prompts[i]);
+            task.params.res_type = TASK_RESPONSE_TYPE_NONE;
+            task.params.embedding_layer_indices = layer_indices;
+            tasks.push_back(std::move(task));
+        }
+        rd.post_tasks(std::move(tasks));
+    }
+
+    auto all_results = rd.wait_for_all(req.should_stop);
+    if (all_results.is_terminated) {
+        return res;
+    }
+    if (all_results.error) {
+        res->error(all_results.error->to_json());
+        return res;
+    }
+
+    std::sort(all_results.results.begin(), all_results.results.end(),
+        [](const auto & lhs, const auto & rhs) {
+            return lhs->index < rhs->index;
+        });
+
+    auto make_embedding_layers_item = [&](const server_task_result_embd & result) {
+        json layer_results = json::array();
+        for (const auto & layer : result.embedding_layers) {
+            layer_results.push_back({
+                {"layer",     layer.layer},
+                {"embedding", layer.embedding},
+            });
+        }
+
+        json item = {
+            {"index",      result.index},
+            {"num_tokens", result.n_tokens},
+            {"results",    layer_results},
+        };
+        if (include_final) {
+            item.push_back({"final_embedding", result.embedding});
+        }
+        return item;
+    };
+
+    json data = json::array();
+    for (const auto & result_ptr : all_results.results) {
+        auto * result = dynamic_cast<server_task_result_embd *>(result_ptr.get());
+        GGML_ASSERT(result != nullptr);
+        data.push_back(make_embedding_layers_item(*result));
+    }
+
+    json root = {
+        {"model",       meta->model_name},
+        {"hidden_size", llama_model_n_embd_out(ctx_server.model_tgt)},
+        {"layers",      layer_indices},
+    };
+    if (!content_is_array && data.size() == 1) {
+        root.push_back({"object",      "embedding_layers"});
+        root.push_back({"num_tokens",  data[0].at("num_tokens")});
+        root.push_back({"results",     data[0].at("results")});
+        if (include_final) {
+            root.push_back({"final_embedding", data[0].at("final_embedding")});
+        }
+    } else {
+        root.push_back({"object", "embedding_layers_batch"});
+        root.push_back({"data",   data});
+    }
     res->ok(root);
     return res;
 }
