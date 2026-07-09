@@ -81,6 +81,11 @@ public:
         return queue_tasks_deferred.size();
     }
 
+    size_t queue_tasks_size() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return queue_tasks.size();
+    }
+
     //
     // Functions below are not thread-safe, must only be used before start_loop() is called
     //
