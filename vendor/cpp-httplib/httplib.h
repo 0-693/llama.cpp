@@ -182,7 +182,9 @@
 #endif
 
 #ifndef CPPHTTPLIB_LISTEN_BACKLOG
-#define CPPHTTPLIB_LISTEN_BACKLOG 5
+// MOVA fix 2026-07-05: backlog 5 overflows under bursts of concurrent
+// fresh connections from encode workers (kernel RST -> client BrokenPipe).
+#define CPPHTTPLIB_LISTEN_BACKLOG 4096
 #endif
 
 #ifndef CPPHTTPLIB_MAX_LINE_LENGTH
