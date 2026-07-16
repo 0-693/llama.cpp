@@ -175,7 +175,7 @@ static __global__ void mm_ids_tile_bounds(
 
     for (int expert = 0; expert < n_experts; ++expert) {
         const int32_t count = expert_bounds[expert + 1] - expert_bounds[expert];
-        tile_prefix += (count + cols_per_tile - 1) / cols_per_tile;
+        tile_prefix += count / cols_per_tile + (count % cols_per_tile != 0);
         expert_tile_bounds[expert + 1] = tile_prefix;
     }
 }

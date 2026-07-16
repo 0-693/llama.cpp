@@ -10,6 +10,9 @@ using namespace ggml_cuda_mma;
 #define MMF_ROWS_PER_BLOCK 32
 #define MMF_ROWS_PER_BLOCK_CDNA 64
 
+static constexpr int MMF_MUL_MAT_ID_COLS_PER_BLOCK = 16;
+static constexpr int MMF_MAX_GRID_Y                 = 65535;
+
 static __forceinline__ int64_t mmf_get_max_block_size(int cc) {
     if (GGML_CUDA_CC_IS_CDNA(cc)) {
         return 512;
@@ -645,12 +648,16 @@ static inline void mul_mat_f_switch_ids(
         }
 
         if (compact_tiles) {
+            GGML_ASSERT(block_nums.z == 1);
             ggml_cuda_launch_mm_ids_tile_bounds(
                 ids_data->expert_bounds_dev, ids_data->expert_tile_bounds_dev,
                 ids_data->n_experts, cols_per_block, stream);
+            CUDA_CHECK(cudaGetLastError());
         }
 
-        const int max_compact_tiles = (ids_data->n_ids + cols_per_block - 1) / cols_per_block + ids_data->n_experts - 1;
+        const int max_compact_tiles = ids_data->n_ids / cols_per_block +
+            (ids_data->n_ids % cols_per_block != 0) + ids_data->n_experts - 1;
+        GGML_ASSERT(!compact_tiles || (max_compact_tiles > 0 && max_compact_tiles <= MMF_MAX_GRID_Y));
         dim3 block_nums_ids = compact_tiles
             ? dim3(block_nums.x, max_compact_tiles, block_nums.z)
             : dim3(block_nums.x, ids_data->n_experts, max_tiles);
@@ -714,6 +721,7 @@ static inline void mul_mat_f_switch_ids(
                     sis1_fd, nch_fd);
             }
         }
+        CUDA_CHECK(cudaGetLastError());
     } else if (ids) {
         const int64_t col_tiles = (ncols_dst + cols_per_block - 1) / cols_per_block;
         dim3 block_nums_ids = block_nums;
@@ -856,7 +864,8 @@ static void mul_mat_f_switch_cols_per_block(
         const int64_t nsamples_dst, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
         cudaStream_t stream, const mmf_ids_data * ids_data) {
 
-    const int ncols_case = (ids && ncols_dst > 16) ? 16 : ncols_dst;
+    const int ncols_case = (ids && ncols_dst > MMF_MUL_MAT_ID_COLS_PER_BLOCK) ?
+        MMF_MUL_MAT_ID_COLS_PER_BLOCK : ncols_dst;
 
     GGML_ASSERT(ids || ncols_dst <= 16);
 

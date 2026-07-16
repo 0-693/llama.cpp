@@ -2689,6 +2689,13 @@ static bool ggml_cuda_should_use_device_mmid_fallback(
         return false;
     }
 
+    const int64_t n_ids = n_tokens*n_expert_used;
+    const int64_t max_compact_tiles = n_ids / MMF_MUL_MAT_ID_COLS_PER_BLOCK +
+        (n_ids % MMF_MUL_MAT_ID_COLS_PER_BLOCK != 0) + src0->ne[2] - 1;
+    if (max_compact_tiles <= 0 || max_compact_tiles > MMF_MAX_GRID_Y) {
+        return false;
+    }
+
     const size_t  routing_smem   = n_tokens*sizeof(uint32_t);
     const size_t  routing_limit  = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
     const size_t  ids_stride     = ids->nb[1] / ids->nb[0];
