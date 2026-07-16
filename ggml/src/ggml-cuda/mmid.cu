@@ -162,3 +162,20 @@ void ggml_cuda_launch_mm_ids_helper(
             break;
     }
 }
+
+static __global__ void mm_ids_inverse(
+        const int32_t * __restrict__ ids_dst, int32_t * __restrict__ ids_dst_inverse, const int64_t n_ids) {
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+            i < n_ids;
+            i += int64_t(blockDim.x) * gridDim.x) {
+        ids_dst_inverse[ids_dst[i]] = static_cast<int32_t>(i);
+    }
+}
+
+void ggml_cuda_launch_mm_ids_inverse(
+        const int32_t * ids_dst, int32_t * ids_dst_inverse, int64_t n_ids, cudaStream_t stream) {
+    constexpr int block_size = 256;
+    GGML_ASSERT(n_ids > 0 && n_ids <= INT32_MAX);
+    const int num_blocks = std::min<int64_t>((n_ids + block_size - 1) / block_size, 65535);
+    mm_ids_inverse<<<num_blocks, block_size, 0, stream>>>(ids_dst, ids_dst_inverse, n_ids);
+}

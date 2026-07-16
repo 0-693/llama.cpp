@@ -28,6 +28,7 @@
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
+#include "ggml-cuda/mmid.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -2630,6 +2631,80 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 }
 
+static void ggml_cuda_mul_mat_bf16_to_bf16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        ggml_tensor * dst) {
+    GGML_ASSERT(src0->type == GGML_TYPE_BF16);
+    GGML_ASSERT(src1->type == GGML_TYPE_BF16);
+    GGML_ASSERT(dst->type  == GGML_TYPE_BF16);
+    GGML_ASSERT(src0->ne[0] == src1->ne[0]);
+    GGML_ASSERT(src0->ne[1] == dst->ne[0]);
+    GGML_ASSERT(src1->ne[1] == dst->ne[1]);
+    GGML_ASSERT(src0->ne[2] == 1 && src0->ne[3] == 1);
+    GGML_ASSERT(src1->ne[2] == 1 && src1->ne[3] == 1);
+    GGML_ASSERT(dst->ne[2]  == 1 && dst->ne[3]  == 1);
+    GGML_ASSERT(ggml_is_contiguous(src0));
+    GGML_ASSERT(ggml_is_contiguous(src1));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(src0->nb[0] == sizeof(nv_bfloat16));
+    GGML_ASSERT(src1->nb[0] == sizeof(nv_bfloat16));
+    GGML_ASSERT(dst->nb[0]  == sizeof(nv_bfloat16));
+
+    const float alpha = 1.0f;
+    const float beta  = 0.0f;
+
+    CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(), ctx.stream()));
+    CUBLAS_CHECK(
+        cublasGemmEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                src0->ne[1], src1->ne[1], src0->ne[0],
+                &alpha, src0->data, CUDA_R_16BF, src0->ne[0],
+                        src1->data, CUDA_R_16BF, src1->ne[0],
+                &beta,  dst->data, CUDA_R_16BF, dst->ne[0],
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+
+static bool ggml_cuda_should_use_device_mmid_fallback(
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * ids,
+        const int cc) {
+    if (getenv("GGML_CUDA_MUL_MAT_ID_FORCE_LEGACY_FALLBACK") != nullptr ||
+            cc != GGML_CUDA_CC_HOPPER || src0->type != GGML_TYPE_BF16 ||
+            !ggml_is_contiguous(src0) || src1->ne[1] <= 0 || ids->ne[0] % src1->ne[1] != 0) {
+        return false;
+    }
+    if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) ||
+            ids->nb[1] % ids->nb[0] != 0 || src1->nb[1] == 0 || src1->nb[2] % src1->nb[1] != 0) {
+        return false;
+    }
+
+    const int64_t n_tokens       = src1->ne[2];
+    const int64_t n_expert_used  = ids->ne[0];
+    if (n_tokens <= 0 || n_tokens >= (1 << 22) ||
+            n_expert_used <= 0 || n_expert_used >= (1 << 10) ||
+            n_tokens > INT32_MAX/n_expert_used || src1->ne[1] > INT_MAX) {
+        return false;
+    }
+
+    const size_t  routing_smem   = n_tokens*sizeof(uint32_t);
+    const size_t  routing_limit  = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+    const size_t  ids_stride     = ids->nb[1] / ids->nb[0];
+    const size_t  src1_stride    = src1->nb[2] / src1->nb[1];
+    if (ids_stride > INT_MAX || src1_stride > INT_MAX) {
+        return false;
+    }
+
+    const size_t  ids_index_max  = size_t(n_tokens - 1)*ids_stride + size_t(n_expert_used - 1);
+    const size_t  src1_index_max = size_t(n_tokens - 1)*src1_stride + size_t(src1->ne[1] - 1);
+
+    return routing_smem <= routing_limit &&
+        src0->ne[0] <= INT_MAX && src0->ne[1] <= INT_MAX && src0->ne[2] <= INT_MAX &&
+        ids_index_max <= INT_MAX && src1_index_max <= INT_MAX;
+}
+
 static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -2681,51 +2756,112 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const ggml_type type_src1_sorted = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
         || ggml_is_quantized(src0->type) ? GGML_TYPE_F32 : src0->type;
-    const ggml_type type_dst_sorted  = GGML_TYPE_F32;
+    const bool use_device_fallback = ggml_cuda_should_use_device_mmid_fallback(src0, src1, ids, cc);
+    const ggml_type type_dst_sorted = use_device_fallback ? GGML_TYPE_BF16 : GGML_TYPE_F32;
     const size_t ts_src1_sorted = ggml_type_size(type_src1_sorted);
     const size_t ts_dst_sorted  = ggml_type_size(type_dst_sorted);
 
     const int64_t n_expert_used = ids->ne[0];
     const int64_t ne_get_rows = ne12 * n_expert_used;
 
-    std::vector<int32_t> ids_to_sorted_host;
-    ids_to_sorted_host.reserve(2*ne_get_rows);
-    std::vector<int32_t> ids_from_sorted_host(ne_get_rows);
+    std::vector<int32_t> tokens_per_expert(ne02 + 1);
 
-    ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
-
-    std::vector<int32_t> tokens_per_expert(ne02);
+    const size_t ids_buf_size = use_device_fallback ?
+        3*size_t(ne_get_rows) + size_t(ne02) + 1 : 2*size_t(ne_get_rows);
+    ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), ids_buf_size);
+    const int32_t * ids_to_sorted   = nullptr;
+    const int32_t * ids_from_sorted = nullptr;
 
     ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
     ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), ne2 *n_expert_used* ne0*ts_dst_sorted);
 
-    std::vector<char> ids_host(ggml_nbytes(ids));
-    CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (use_device_fallback) {
+        static std::once_flag log_once;
+        std::call_once(log_once, [] {
+            GGML_LOG_INFO("using device-routed BF16 MUL_MAT_ID fallback on Hopper\n");
+        });
 
-    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
-        for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
-            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
-                const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                assert(expert_to_use >= 0 && expert_to_use < ne02);
-                if (expert_to_use == i02) {
-                    ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
-                    ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
-                    tokens_per_expert[i02]++;
-                    break;
+        int32_t * ids_to_sorted_dev    = ids_buf_dev.ptr;
+        int32_t * ids_dst_compact_dev = ids_to_sorted_dev    + ne_get_rows;
+        int32_t * ids_from_sorted_dev  = ids_dst_compact_dev + ne_get_rows;
+        int32_t * expert_bounds_dev    = ids_from_sorted_dev  + ne_get_rows;
+
+        GGML_ASSERT(ne02 <= INT_MAX);
+        GGML_ASSERT(ne12 <= INT_MAX);
+        GGML_ASSERT(n_expert_used <= INT_MAX);
+        GGML_ASSERT(ne11 <= INT_MAX);
+
+        const int si1  = static_cast<int>(ids->nb[1] / ids->nb[0]);
+        const int sis1 = static_cast<int>(src1->nb[2] / src1->nb[1]);
+        GGML_ASSERT(sis1 > 0);
+
+        ggml_cuda_launch_mm_ids_helper(
+            (const int32_t *) ids->data,
+            ids_to_sorted_dev,
+            ids_dst_compact_dev,
+            expert_bounds_dev,
+            static_cast<int>(ne02),
+            static_cast<int>(ne12),
+            static_cast<int>(n_expert_used),
+            static_cast<int>(ne11),
+            si1,
+            sis1,
+            stream);
+        CUDA_CHECK(cudaGetLastError());
+
+        CUDA_CHECK(cudaMemcpyAsync(
+            tokens_per_expert.data(),
+            expert_bounds_dev,
+            tokens_per_expert.size()*sizeof(int32_t),
+            cudaMemcpyDeviceToHost,
+            stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        GGML_ASSERT(tokens_per_expert.front() == 0);
+        GGML_ASSERT(tokens_per_expert.back() == ne_get_rows);
+        for (int64_t i02 = 0; i02 < ne02; ++i02) {
+            GGML_ASSERT(tokens_per_expert[i02] <= tokens_per_expert[i02 + 1]);
+            tokens_per_expert[i02] = tokens_per_expert[i02 + 1] - tokens_per_expert[i02];
+        }
+
+        ggml_cuda_launch_mm_ids_inverse(ids_dst_compact_dev, ids_from_sorted_dev, ne_get_rows, stream);
+        CUDA_CHECK(cudaGetLastError());
+
+        ids_to_sorted   = ids_to_sorted_dev;
+        ids_from_sorted = ids_from_sorted_dev;
+    } else {
+        std::vector<int32_t> ids_to_sorted_host;
+        ids_to_sorted_host.reserve(2*ne_get_rows);
+        std::vector<int32_t> ids_from_sorted_host(ne_get_rows);
+
+        std::vector<char> ids_host(ggml_nbytes(ids));
+        CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
+            for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
+                for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+                    const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
+                    assert(expert_to_use >= 0 && expert_to_use < ne02);
+                    if (expert_to_use == i02) {
+                        ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
+                        ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
+                        tokens_per_expert[i02]++;
+                        break;
+                    }
                 }
             }
         }
+        GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
+
+        ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
+
+        CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
+        ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;
     }
-    GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
-
-    ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
-
-    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
-    const int32_t * ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;
 
     get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
         ne10, nb11, nb12, nb13,
@@ -2775,7 +2911,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
         dst_slice.data   = dst_data_cur;
 
-        ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+        if (use_device_fallback) {
+            ggml_cuda_mul_mat_bf16_to_bf16(ctx, &src0_slice, &src1_slice, &dst_slice);
+        } else {
+            ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+        }
         CUDA_CHECK(cudaGetLastError());
 
         src1_data_cur += src1_slice.nb[2];
