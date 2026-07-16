@@ -58,6 +58,7 @@ void ggml_cuda_mul_mat_f(
     ggml_cuda_pool_alloc<int32_t> ids_src_compact_dev;
     ggml_cuda_pool_alloc<int32_t> ids_dst_compact_dev;
     ggml_cuda_pool_alloc<int32_t> expert_bounds_dev;
+    ggml_cuda_pool_alloc<int32_t> expert_tile_bounds_dev;
 
     // For MUL_MAT_ID the memory layout is different than for MUL_MAT:
     const int64_t ncols_dst          = ids ? ne2  : ne1;
@@ -85,6 +86,9 @@ void ggml_cuda_mul_mat_f(
         ids_src_compact_dev.alloc(ctx.pool(), ne_get_rows);
         ids_dst_compact_dev.alloc(ctx.pool(), ne_get_rows);
         expert_bounds_dev.alloc(ctx.pool(), n_experts + 1);
+        if (round_output_to_bf16) {
+            expert_tile_bounds_dev.alloc(ctx.pool(), n_experts + 1);
+        }
 
         const int si1  = static_cast<int>(ids_s1);
         const int sis1 = static_cast<int>(src1->nb[2] / src1->nb[1]);
@@ -95,12 +99,14 @@ void ggml_cuda_mul_mat_f(
             static_cast<int>(n_experts), static_cast<int>(n_tokens), static_cast<int>(n_expert_used), static_cast<int>(ne11), si1, sis1, ctx.stream());
         CUDA_CHECK(cudaGetLastError());
 
-        ids_info.ids_src_compact   = ids_src_compact_dev.get();
-        ids_info.ids_dst_compact   = ids_dst_compact_dev.get();
-        ids_info.expert_bounds_dev = expert_bounds_dev.get();
-        ids_info.n_experts         = static_cast<int>(n_experts);
-        ids_info.sis1              = sis1;
-        ids_info.round_output_to_bf16 = round_output_to_bf16;
+        ids_info.ids_src_compact        = ids_src_compact_dev.get();
+        ids_info.ids_dst_compact        = ids_dst_compact_dev.get();
+        ids_info.expert_bounds_dev      = expert_bounds_dev.get();
+        ids_info.expert_tile_bounds_dev = round_output_to_bf16 ? expert_tile_bounds_dev.get() : nullptr;
+        ids_info.n_experts              = static_cast<int>(n_experts);
+        ids_info.n_ids                  = static_cast<int>(ne_get_rows);
+        ids_info.sis1                   = sis1;
+        ids_info.round_output_to_bf16   = round_output_to_bf16;
         ids_info_ptr = &ids_info;
     }
 

@@ -3,6 +3,7 @@
 #include "mma.cuh"
 #include "common.cuh"
 #include "convert.cuh"
+#include "mmid.cuh"
 
 using namespace ggml_cuda_mma;
 
@@ -37,7 +38,9 @@ struct mmf_ids_data {
     const int32_t * ids_src_compact = nullptr;
     const int32_t * ids_dst_compact = nullptr;
     const int32_t * expert_bounds_dev = nullptr;
+    int32_t * expert_tile_bounds_dev = nullptr;
     int n_experts = 0;
+    int n_ids = 0;
     int sis1 = 0;
     // When enabled, round the FP32 accumulator to BF16 before expanding it
     // back to F32.  This matches the legacy BF16-output cuBLAS contract.
@@ -312,12 +315,14 @@ static __global__ void mul_mat_f(
 }
 
 //This kernel is for larger batch sizes of mul_mat_id
-template <typename T, int rows_per_block, int cols_per_block, int nwarps, bool round_output_to_bf16>
+template <typename T, int rows_per_block, int cols_per_block, int nwarps, bool round_output_to_bf16, bool compact_tiles>
 __launch_bounds__(ggml_cuda_get_physical_warp_size()*nwarps, 1)
 static __global__ void mul_mat_f_ids(
         const T * __restrict__ x, const float * __restrict__ y,
         const int32_t * __restrict__ ids_src_compact, const int32_t * __restrict__ ids_dst_compact,
-        const int32_t * __restrict__ expert_bounds, float * __restrict__ dst,
+        const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ expert_tile_bounds,
+        const int n_experts,
+        float * __restrict__ dst,
         const int ncols, const int ncols_dst_total, const int nchannels_dst, const int stride_row, const int stride_col_y, const int stride_col_dst,
         const int channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const int sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
@@ -360,13 +365,38 @@ static __global__ void mul_mat_f_ids(
 
     const int row0        = blockIdx.x * rows_per_block;
 
-    const int expert_idx = blockIdx.y;
+    int expert_idx;
+    int tile_idx;
+    if constexpr (compact_tiles) {
+        const int global_tile = blockIdx.y;
+        const int total_tiles  = expert_tile_bounds[n_experts];
+        if (global_tile >= total_tiles) {
+            return;
+        }
+
+        int first = 0;
+        int last  = n_experts;
+        while (first + 1 < last) {
+            const int middle = (first + last) / 2;
+            if (expert_tile_bounds[middle] <= global_tile) {
+                first = middle;
+            } else {
+                last = middle;
+            }
+        }
+
+        expert_idx = first;
+        tile_idx   = global_tile - expert_tile_bounds[expert_idx];
+    } else {
+        expert_idx = blockIdx.y;
+        tile_idx   = blockIdx.z;
+    }
+
     const int expert_start = expert_bounds[expert_idx];
     const int expert_end   = expert_bounds[expert_idx + 1];
     const int ncols_expert = expert_end - expert_start;
 
     const int tiles_for_expert = (ncols_expert + cols_per_block - 1) / cols_per_block;
-    const int tile_idx = blockIdx.z;
     if (tile_idx >= tiles_for_expert) {
         return;
     }
@@ -585,7 +615,7 @@ static __global__ void mul_mat_f_ids(
     }
     }
 #else
-    GGML_UNUSED_VARS(x, y, ids_src_compact, ids_dst_compact, expert_bounds, dst,
+    GGML_UNUSED_VARS(x, y, ids_src_compact, ids_dst_compact, expert_bounds, expert_tile_bounds, n_experts, dst,
         ncols, ncols_dst_total, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, sis1_fd, nch_fd);
@@ -608,26 +638,57 @@ static inline void mul_mat_f_switch_ids(
     // Use the compact-ids kernel only for larger tiles; for small ncols_dst (< 16)
     // we prefer the normal mul_mat_f path with has_ids=true.
     if (has_ids_data && ncols_dst > 16) {
+        const bool compact_tiles = ids_data->expert_tile_bounds_dev != nullptr;
         const int max_tiles = (int) ((ncols_dst + cols_per_block - 1) / cols_per_block);
         if (max_tiles == 0) {
             return;
         }
-        dim3 block_nums_ids(block_nums.x, ids_data->n_experts, max_tiles);
+
+        if (compact_tiles) {
+            ggml_cuda_launch_mm_ids_tile_bounds(
+                ids_data->expert_bounds_dev, ids_data->expert_tile_bounds_dev,
+                ids_data->n_experts, cols_per_block, stream);
+        }
+
+        const int max_compact_tiles = (ids_data->n_ids + cols_per_block - 1) / cols_per_block + ids_data->n_experts - 1;
+        dim3 block_nums_ids = compact_tiles
+            ? dim3(block_nums.x, max_compact_tiles, block_nums.z)
+            : dim3(block_nums.x, ids_data->n_experts, max_tiles);
 
         const uint3 sis1_fd = ids_data->sis1 > 0 ? init_fastdiv_values((uint32_t) ids_data->sis1) : make_uint3(0, 0, 1);
         const uint3 nch_fd  = init_fastdiv_values((uint32_t) nchannels_dst);
 
         if constexpr (std::is_same_v<T, nv_bfloat162>) {
             if (ids_data->round_output_to_bf16) {
-                mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps, true><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
-                    (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->expert_bounds_dev, dst,
+                if (compact_tiles) {
+                    mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps, true, true><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
+                        (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->expert_bounds_dev,
+                        ids_data->expert_tile_bounds_dev, ids_data->n_experts, dst,
+                        ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
+                        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
+                        sis1_fd, nch_fd);
+                } else {
+                    mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps, true, false><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
+                        (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->expert_bounds_dev,
+                        ids_data->expert_tile_bounds_dev, ids_data->n_experts, dst,
+                        ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
+                        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
+                        sis1_fd, nch_fd);
+                }
+            } else if (compact_tiles) {
+                mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps, false, true><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
+                    (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->expert_bounds_dev,
+                    ids_data->expert_tile_bounds_dev, ids_data->n_experts, dst,
                     ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
                     channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                     sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
                     sis1_fd, nch_fd);
             } else {
-                mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps, false><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
-                    (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->expert_bounds_dev, dst,
+                mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps, false, false><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
+                    (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->expert_bounds_dev,
+                    ids_data->expert_tile_bounds_dev, ids_data->n_experts, dst,
                     ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
                     channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                     sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
@@ -635,12 +696,23 @@ static inline void mul_mat_f_switch_ids(
             }
         } else {
             GGML_ASSERT(!ids_data->round_output_to_bf16);
-            mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps, false><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
-                (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->expert_bounds_dev, dst,
-                ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
-                channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-                sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
-                sis1_fd, nch_fd);
+            if (compact_tiles) {
+                mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps, false, true><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
+                    (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->expert_bounds_dev,
+                    ids_data->expert_tile_bounds_dev, ids_data->n_experts, dst,
+                    ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
+                    channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                    sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
+                    sis1_fd, nch_fd);
+            } else {
+                mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps, false, false><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
+                    (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->expert_bounds_dev,
+                    ids_data->expert_tile_bounds_dev, ids_data->n_experts, dst,
+                    ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
+                    channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                    sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
+                    sis1_fd, nch_fd);
+            }
         }
     } else if (ids) {
         const int64_t col_tiles = (ncols_dst + cols_per_block - 1) / cols_per_block;

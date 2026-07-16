@@ -163,6 +163,31 @@ void ggml_cuda_launch_mm_ids_helper(
     }
 }
 
+static __global__ void mm_ids_tile_bounds(
+        const int32_t * __restrict__ expert_bounds, int32_t * __restrict__ expert_tile_bounds,
+        const int n_experts, const int cols_per_tile) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) {
+        return;
+    }
+
+    int32_t tile_prefix = 0;
+    expert_tile_bounds[0] = 0;
+
+    for (int expert = 0; expert < n_experts; ++expert) {
+        const int32_t count = expert_bounds[expert + 1] - expert_bounds[expert];
+        tile_prefix += (count + cols_per_tile - 1) / cols_per_tile;
+        expert_tile_bounds[expert + 1] = tile_prefix;
+    }
+}
+
+void ggml_cuda_launch_mm_ids_tile_bounds(
+        const int32_t * expert_bounds, int32_t * expert_tile_bounds,
+        const int n_experts, const int cols_per_tile, cudaStream_t stream) {
+    GGML_ASSERT(n_experts > 0);
+    GGML_ASSERT(cols_per_tile > 0);
+    mm_ids_tile_bounds<<<1, 1, 0, stream>>>(expert_bounds, expert_tile_bounds, n_experts, cols_per_tile);
+}
+
 static __global__ void mm_ids_inverse(
         const int32_t * __restrict__ ids_dst, int32_t * __restrict__ ids_dst_inverse, const int64_t n_ids) {
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
