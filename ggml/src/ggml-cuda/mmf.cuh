@@ -39,11 +39,29 @@ struct mmf_ids_data {
     const int32_t * expert_bounds_dev = nullptr;
     int n_experts = 0;
     int sis1 = 0;
+    // When enabled, round the FP32 accumulator to BF16 before expanding it
+    // back to F32.  This matches the legacy BF16-output cuBLAS contract.
+    bool round_output_to_bf16 = false;
 };
 
-void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
+void ggml_cuda_mul_mat_f(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * ids,
+        ggml_tensor * dst,
+        bool round_output_to_bf16 = false);
 
-bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * scr0_ne, const size_t * src0_nb, const int src1_ncols, bool mul_mat_id);
+bool ggml_cuda_should_use_mmf(
+        enum ggml_type type,
+        int cc,
+        int warp_size,
+        const int64_t * scr0_ne,
+        const size_t * src0_nb,
+        int src1_ncols,
+        bool mul_mat_id,
+        // Used only by the opt-in Hopper device-only MUL_MAT_ID path.
+        bool ignore_mmid_ncols_limit = false);
 
 template <typename T, int rows_per_block, int cols_per_block, int nwarps, bool has_ids>
 __launch_bounds__(ggml_cuda_get_physical_warp_size()*nwarps, 1)
@@ -294,7 +312,7 @@ static __global__ void mul_mat_f(
 }
 
 //This kernel is for larger batch sizes of mul_mat_id
-template <typename T, int rows_per_block, int cols_per_block, int nwarps>
+template <typename T, int rows_per_block, int cols_per_block, int nwarps, bool round_output_to_bf16>
 __launch_bounds__(ggml_cuda_get_physical_warp_size()*nwarps, 1)
 static __global__ void mul_mat_f_ids(
         const T * __restrict__ x, const float * __restrict__ y,
@@ -554,7 +572,13 @@ static __global__ void mul_mat_f_ids(
                 const int slot = (int) qrm.y;
 #pragma unroll
                 for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
-                    dst[slot * stride_channel_dst + token * stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
+                    if constexpr (round_output_to_bf16) {
+                        static_assert(std::is_same_v<T, nv_bfloat162>, "BF16 output rounding requires BF16 MMA inputs");
+                        dst[slot * stride_channel_dst + token * stride_col_dst + row0 + i0*warp_size + threadIdx.x] =
+                            ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(sum[i0]));
+                    } else {
+                        dst[slot * stride_channel_dst + token * stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
+                    }
                 }
             }
         }
@@ -593,12 +617,31 @@ static inline void mul_mat_f_switch_ids(
         const uint3 sis1_fd = ids_data->sis1 > 0 ? init_fastdiv_values((uint32_t) ids_data->sis1) : make_uint3(0, 0, 1);
         const uint3 nch_fd  = init_fastdiv_values((uint32_t) nchannels_dst);
 
-        mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
-            (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->expert_bounds_dev, dst,
-            ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
-            channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-            sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
-            sis1_fd, nch_fd);
+        if constexpr (std::is_same_v<T, nv_bfloat162>) {
+            if (ids_data->round_output_to_bf16) {
+                mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps, true><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
+                    (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->expert_bounds_dev, dst,
+                    ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
+                    channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                    sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
+                    sis1_fd, nch_fd);
+            } else {
+                mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps, false><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
+                    (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->expert_bounds_dev, dst,
+                    ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
+                    channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                    sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
+                    sis1_fd, nch_fd);
+            }
+        } else {
+            GGML_ASSERT(!ids_data->round_output_to_bf16);
+            mul_mat_f_ids<T, rows_per_block, cols_per_block, nwarps, false><<<block_nums_ids, block_dims, nbytes_shared_total, stream>>>
+                (x, y, ids_data->ids_src_compact, ids_data->ids_dst_compact, ids_data->expert_bounds_dev, dst,
+                ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
+                channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
+                sis1_fd, nch_fd);
+        }
     } else if (ids) {
         const int64_t col_tiles = (ncols_dst + cols_per_block - 1) / cols_per_block;
         dim3 block_nums_ids = block_nums;

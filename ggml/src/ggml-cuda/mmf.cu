@@ -10,10 +10,17 @@ static __forceinline__ int mmf_get_rows_per_block(const int cc) {
     }
 }
 
-void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+void ggml_cuda_mul_mat_f(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * ids,
+        ggml_tensor * dst,
+        const bool round_output_to_bf16) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(!ids ||  ids->type == GGML_TYPE_I32);
     GGML_ASSERT(         dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(!round_output_to_bf16 || (ids && src0->type == GGML_TYPE_BF16));
 
 
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -93,8 +100,11 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         ids_info.expert_bounds_dev = expert_bounds_dev.get();
         ids_info.n_experts         = static_cast<int>(n_experts);
         ids_info.sis1              = sis1;
+        ids_info.round_output_to_bf16 = round_output_to_bf16;
         ids_info_ptr = &ids_info;
     }
+
+    GGML_ASSERT(!round_output_to_bf16 || ids_info_ptr != nullptr);
 
     const int device    = ggml_cuda_get_device();
     const int cc        = ggml_cuda_info().devices[device].cc;
@@ -131,7 +141,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 }
 
 bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * src0_ne,
-        const size_t * src0_nb, const int src1_ncols, bool mul_mat_id) {
+        const size_t * src0_nb, const int src1_ncols, bool mul_mat_id, const bool ignore_mmid_ncols_limit) {
     if (ggml_is_quantized(type)) {
         return false;
     }
@@ -160,10 +170,12 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const 
     }
 
     if (mul_mat_id) {
-        if (src0_ne[1] <= 1024 && src1_ncols > 512) {
-            return false;
-        } else if(src0_ne[1] > 1024 && src1_ncols > 128) {
-            return false;
+        if (!ignore_mmid_ncols_limit) {
+            if (src0_ne[1] <= 1024 && src1_ncols > 512) {
+                return false;
+            } else if(src0_ne[1] > 1024 && src1_ncols > 128) {
+                return false;
+            }
         }
     } else {
         if (GGML_CUDA_CC_IS_RDNA3_0(cc) && src1_ncols > 8) {
