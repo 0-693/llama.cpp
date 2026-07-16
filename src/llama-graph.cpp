@@ -1190,11 +1190,14 @@ void llm_graph_result::reset() {
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
     t_embd        = nullptr;
+    t_embd_bf16   = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
+    t_layer_out.resize(LLAMA_MAX_LAYERS);
+    std::fill(t_layer_out.begin(), t_layer_out.end(), nullptr);
 
     t_sampled.clear();
     t_sampled_probs.clear();
@@ -1225,11 +1228,14 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
-    if (t_logits != nullptr) {
+    if (t_logits != nullptr && !params.cparams.embeddings_only) {
         ggml_set_output(t_logits);
     }
-    if (t_embd != nullptr) {
+    if (t_embd != nullptr && params.cparams.embeddings) {
         ggml_set_output(t_embd);
+    }
+    if (t_embd_bf16 != nullptr && params.cparams.embeddings_bf16) {
+        ggml_set_output(t_embd_bf16);
     }
     if (t_embd_pooled != nullptr) {
         ggml_set_output(t_embd_pooled);
@@ -1243,6 +1249,15 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
             if (embeddings_layer_inp[il]) {
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
+            }
+        }
+    }
+    {
+        const auto & embeddings_layer_out = params.cparams.embeddings_layer_out;
+        for (size_t il = 0; il < embeddings_layer_out.size(); ++il) {
+            if (embeddings_layer_out[il]) {
+                GGML_ASSERT(t_layer_out[il] != nullptr && "layer output tensor is null");
+                ggml_set_output(t_layer_out[il]);
             }
         }
     }

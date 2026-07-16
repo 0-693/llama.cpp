@@ -114,6 +114,35 @@ LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
+// Enable the Gemma4 embedding-only graph and BF16 graph outputs used by the
+// multilayer encoder endpoint.
+LLAMA_API void llama_set_embeddings_bf16(struct llama_context * ctx, bool value);
+LLAMA_API void llama_set_embeddings_only(struct llama_context * ctx, bool value);
+LLAMA_API void llama_set_embeddings_layer_out(struct llama_context * ctx, uint32_t lid, bool value);
+
+LLAMA_API const uint16_t * llama_get_embeddings_bf16(struct llama_context * ctx);
+LLAMA_API const uint16_t * llama_get_embeddings_layer_out(struct llama_context * ctx, uint32_t lid);
+
+struct llama_embedding_output_stats {
+    uint64_t ubatch_count             = 0;
+    uint64_t graph_compute_count      = 0;
+    uint64_t d2h_copy_count           = 0;
+    uint64_t d2h_bytes                = 0;
+    uint64_t output_sync_count        = 0;
+    uint64_t host_buffer_resize_count = 0;
+    uint64_t host_buffer_pinned       = 0;
+};
+
+LLAMA_API bool llama_get_embeddings_bf16_outputs(struct llama_context * ctx,
+                                                 const uint32_t *       layer_ids,
+                                                 size_t                 n_layer_ids,
+                                                 const uint16_t **      final_output,
+                                                 const uint16_t **      layer_outputs);
+LLAMA_API bool llama_get_last_embedding_output_stats(const struct llama_context *          ctx,
+                                                     struct llama_embedding_output_stats * stats);
+
+LLAMA_API bool llama_model_supports_embeddings_layer_out(const struct llama_model * model);
+
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 //

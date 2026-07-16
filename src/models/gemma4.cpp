@@ -397,6 +397,13 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
 
+        if (cparams.embeddings_layer_out[il]) {
+            ggml_tensor * layer_out = ggml_cast(ctx0, cur, GGML_TYPE_BF16);
+            cb(layer_out, "l_out_bf16", il);
+            res->t_layer_out[il] = layer_out;
+            ggml_build_forward_expand(gf, layer_out);
+        }
+
         // input for next layer
         inpL = cur;
     }
@@ -419,6 +426,19 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+
+    if (cparams.embeddings_bf16) {
+        ggml_tensor * embd_bf16 = ggml_cast(ctx0, cur, GGML_TYPE_BF16);
+        cb(embd_bf16, "result_norm_bf16", -1);
+        res->t_embd_bf16 = embd_bf16;
+        ggml_build_forward_expand(gf, embd_bf16);
+    }
+
+    if (cparams.embeddings_only) {
+        GGML_ASSERT(cparams.embeddings || cparams.embeddings_bf16);
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
 
     // lm_head
     cur = build_lora_mm(model.output, cur, model.output_s);
