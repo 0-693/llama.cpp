@@ -2745,6 +2745,23 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
             return;
         }
+
+        // The device-only path is opt-in because its custom MMA reduction order is
+        // not the same as the legacy per-expert cuBLAS path.  Keep the legacy path
+        // as the default and provide an explicit environment-variable rollback.
+        const bool force_device_mmf = getenv("GGML_CUDA_MUL_MAT_ID_FORCE_DEVICE_MMF") != nullptr;
+        const bool device_mmid_ok   = force_device_mmf && ggml_cuda_should_use_device_mmid_fallback(src0, src1, ids, cc);
+        const bool device_mmf_ok    = device_mmid_ok && src1->ne[2] > 16 &&
+            ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2],
+                /*mul_mat_id=*/true, /*ignore_mmid_ncols_limit=*/true);
+        if (device_mmf_ok) {
+            static std::once_flag log_once;
+            std::call_once(log_once, [] {
+                GGML_LOG_INFO("using device-only BF16 MUL_MAT_ID MMF on Hopper\n");
+            });
+            ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst, /*round_output_to_bf16=*/true);
+            return;
+        }
     }
 
     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
