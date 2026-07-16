@@ -610,13 +610,21 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+        if (mul_mat_id_fork_events[i] != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(mul_mat_id_fork_events[i]));
+        }
+        for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+            if (mul_mat_id_join_events[i][j] != nullptr) {
+                CUDA_CHECK(cudaEventDestroy(mul_mat_id_join_events[i][j]));
+            }
+            if (cublas_handles[i][j] != nullptr) {
+                CUBLAS_CHECK(cublasDestroy(cublas_handles[i][j]));
+            }
+        }
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
                 CUDA_CHECK(cudaStreamDestroy(streams[i][j]));
             }
-        }
-        if (cublas_handles[i] != nullptr) {
-            CUBLAS_CHECK(cublasDestroy(cublas_handles[i]));
         }
     }
 }
@@ -2631,8 +2639,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 }
 
-static void ggml_cuda_mul_mat_bf16_to_bf16(
-        ggml_backend_cuda_context & ctx,
+static void ggml_cuda_mul_mat_bf16_to_bf16_with_handle(
+        cublasHandle_t handle,
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst) {
@@ -2655,15 +2663,49 @@ static void ggml_cuda_mul_mat_bf16_to_bf16(
     const float alpha = 1.0f;
     const float beta  = 0.0f;
 
-    CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(), ctx.stream()));
     CUBLAS_CHECK(
-        cublasGemmEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
+        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                 src0->ne[1], src1->ne[1], src0->ne[0],
                 &alpha, src0->data, CUDA_R_16BF, src0->ne[0],
                         src1->data, CUDA_R_16BF, src1->ne[0],
                 &beta,  dst->data, CUDA_R_16BF, dst->ne[0],
                 CUBLAS_COMPUTE_32F,
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+
+static void ggml_cuda_mul_mat_bf16_to_bf16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        ggml_tensor * dst) {
+    cublasHandle_t handle = ctx.cublas_handle();
+    CUBLAS_CHECK(cublasSetStream(handle, ctx.stream()));
+    ggml_cuda_mul_mat_bf16_to_bf16_with_handle(handle, src0, src1, dst);
+}
+
+static int ggml_cuda_mul_mat_id_cublas_stream_count() {
+    static const int stream_count = [] {
+        const char * value = getenv("GGML_CUDA_MUL_MAT_ID_CUBLAS_STREAMS");
+        if (value == nullptr) {
+            return 1;
+        }
+
+        const char * end = value;
+        while (*end != '\0') {
+            ++end;
+        }
+
+        int parsed_stream_count = 0;
+        const std::from_chars_result result = std::from_chars(value, end, parsed_stream_count);
+        if (result.ec != std::errc{} || result.ptr != end ||
+                parsed_stream_count < 1 || parsed_stream_count > GGML_CUDA_MAX_STREAMS) {
+            GGML_LOG_WARN("invalid GGML_CUDA_MUL_MAT_ID_CUBLAS_STREAMS='%s'; using one stream\n", value);
+            return 1;
+        }
+
+        return parsed_stream_count;
+    }();
+    return stream_count;
 }
 
 static bool ggml_cuda_should_use_device_mmid_fallback(
@@ -2893,8 +2935,51 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
     CUDA_CHECK(cudaGetLastError());
 
+    const int requested_cublas_streams = ggml_cuda_mul_mat_id_cublas_stream_count();
+    int nonempty_experts = 0;
+    for (int64_t i02 = 0; i02 < ne02; ++i02) {
+        nonempty_experts += tokens_per_expert[i02] > 0;
+    }
+
+    bool stream_capture_inactive = true;
+#ifdef USE_CUDA_GRAPH
+    if (use_device_fallback && ctx.curr_stream_no == 0 && requested_cublas_streams >= 2) {
+        cudaStreamCaptureStatus capture_status;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
+        stream_capture_inactive = capture_status == cudaStreamCaptureStatusNone;
+    }
+#endif
+
+    const int n_cublas_streams = use_device_fallback && ctx.curr_stream_no == 0 && stream_capture_inactive &&
+        requested_cublas_streams >= 2 && requested_cublas_streams <= GGML_CUDA_MAX_STREAMS ?
+        std::min(requested_cublas_streams, nonempty_experts) : 1;
+
+    if (n_cublas_streams > 1) {
+        static std::once_flag log_once;
+        std::call_once(log_once, [requested_cublas_streams] {
+            GGML_LOG_INFO("using up to %d CUDA streams for per-expert cuBLAS BF16 MUL_MAT_ID on Hopper\n",
+                requested_cublas_streams);
+        });
+
+        for (int stream_no = 0; stream_no < n_cublas_streams; ++stream_no) {
+            cudaStream_t cublas_stream = ctx.stream(ctx.device, stream_no);
+            cublasHandle_t handle = ctx.cublas_handle(ctx.device, stream_no);
+            CUBLAS_CHECK(cublasSetStream(handle, cublas_stream));
+            if (stream_no > 0) {
+                ctx.mul_mat_id_join_event(ctx.device, stream_no);
+            }
+        }
+
+        const cudaEvent_t fork_event = ctx.mul_mat_id_fork_event(ctx.device);
+        CUDA_CHECK(cudaEventRecord(fork_event, stream));
+        for (int stream_no = 1; stream_no < n_cublas_streams; ++stream_no) {
+            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(ctx.device, stream_no), fork_event, 0));
+        }
+    }
+
     char * src1_data_cur = (char *) src1_sorted.ptr;
     char *  dst_data_cur = (char *)  dst_sorted.ptr;
+    int nonempty_expert_index = 0;
     for (int64_t i02 = 0; i02 < ne02; ++i02) {
         if (tokens_per_expert[i02] == 0) {
             continue;
@@ -2936,7 +3021,13 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_slice.data   = dst_data_cur;
 
         if (use_device_fallback) {
-            ggml_cuda_mul_mat_bf16_to_bf16(ctx, &src0_slice, &src1_slice, &dst_slice);
+            if (n_cublas_streams > 1) {
+                const int stream_no = nonempty_expert_index % n_cublas_streams;
+                ggml_cuda_mul_mat_bf16_to_bf16_with_handle(
+                    ctx.cublas_handle(ctx.device, stream_no), &src0_slice, &src1_slice, &dst_slice);
+            } else {
+                ggml_cuda_mul_mat_bf16_to_bf16(ctx, &src0_slice, &src1_slice, &dst_slice);
+            }
         } else {
             ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
         }
@@ -2944,6 +3035,15 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
         src1_data_cur += src1_slice.nb[2];
         dst_data_cur  +=  dst_slice.nb[2];
+        ++nonempty_expert_index;
+    }
+
+    if (n_cublas_streams > 1) {
+        for (int stream_no = 1; stream_no < n_cublas_streams; ++stream_no) {
+            const cudaEvent_t join_event = ctx.mul_mat_id_join_event(ctx.device, stream_no);
+            CUDA_CHECK(cudaEventRecord(join_event, ctx.stream(ctx.device, stream_no)));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, join_event, 0));
+        }
     }
 
     get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,

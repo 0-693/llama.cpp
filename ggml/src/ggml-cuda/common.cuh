@@ -1394,7 +1394,11 @@ struct ggml_backend_cuda_context {
     cudaEvent_t copy_event = nullptr;
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = { { nullptr } };
-    cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES] = {nullptr};
+    // Independent handles are required for reproducible cuBLAS work on concurrent streams.
+    cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = { { nullptr } };
+    // These operator-local events mirror the backend graph fork/join pattern without sharing its node state.
+    cudaEvent_t mul_mat_id_fork_events[GGML_CUDA_MAX_DEVICES] = { nullptr };
+    cudaEvent_t mul_mat_id_join_events[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = { { nullptr } };
 
     int curr_stream_no = 0;
 
@@ -1471,17 +1475,39 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_stream_context & stream_context() { return concurrent_stream_context; }
 
-    cublasHandle_t cublas_handle(int device) {
-        if (cublas_handles[device] == nullptr) {
+    cublasHandle_t cublas_handle(int device, int stream_no) {
+        GGML_ASSERT(stream_no >= 0 && stream_no < GGML_CUDA_MAX_STREAMS);
+        if (cublas_handles[device][stream_no] == nullptr) {
             ggml_cuda_set_device(device);
-            CUBLAS_CHECK(cublasCreate(&cublas_handles[device]));
-            CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device], CUBLAS_TF32_TENSOR_OP_MATH));
+            CUBLAS_CHECK(cublasCreate(&cublas_handles[device][stream_no]));
+            CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
         }
-        return cublas_handles[device];
+        return cublas_handles[device][stream_no];
+    }
+
+    cublasHandle_t cublas_handle(int device) {
+        return cublas_handle(device, 0);
     }
 
     cublasHandle_t cublas_handle() {
         return cublas_handle(device);
+    }
+
+    cudaEvent_t mul_mat_id_fork_event(int device) {
+        if (mul_mat_id_fork_events[device] == nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaEventCreateWithFlags(&mul_mat_id_fork_events[device], cudaEventDisableTiming));
+        }
+        return mul_mat_id_fork_events[device];
+    }
+
+    cudaEvent_t mul_mat_id_join_event(int device, int stream_no) {
+        GGML_ASSERT(stream_no > 0 && stream_no < GGML_CUDA_MAX_STREAMS);
+        if (mul_mat_id_join_events[device][stream_no] == nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaEventCreateWithFlags(&mul_mat_id_join_events[device][stream_no], cudaEventDisableTiming));
+        }
+        return mul_mat_id_join_events[device][stream_no];
     }
 
     // pool
@@ -1638,4 +1664,3 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
     kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
     CUDA_CHECK(cudaGetLastError());
 }
-
