@@ -7,6 +7,8 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <memory>
+#include <vector>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -95,6 +97,8 @@ struct task_params {
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
     std::vector<int32_t> embedding_layer_indices;
+    bool embedding_bf16 = false;
+    bool embedding_only = false;
 
     json format_logit_bias(const std::vector<llama_logit_bias> & logit_bias) const;
     json to_json(bool only_metrics = false) const;
@@ -470,13 +474,33 @@ struct server_task_result_cmpl_partial : server_task_result {
 };
 
 struct server_task_result_embd : server_task_result {
+    struct bf16_matrix {
+        uint32_t rows = 0;
+        uint32_t cols = 0;
+        size_t offset = 0;
+
+        bool empty() const {
+            return rows == 0 || cols == 0;
+        }
+
+        size_t size() const {
+            return (size_t) rows * cols;
+        }
+    };
+
     struct layer_embedding {
         int32_t layer;
         std::vector<std::vector<float>> embedding;
+        bf16_matrix embedding_bf16;
     };
 
     std::vector<std::vector<float>> embedding;
+    std::shared_ptr<std::vector<uint16_t>> embedding_bf16_arena;
+    bf16_matrix embedding_bf16;
     std::vector<layer_embedding> embedding_layers;
+    uint64_t embedding_bf16_pack_ms = 0;
+    uint64_t embedding_bf16_pack_bytes = 0;
+    uint64_t embedding_bf16_pack_memcpy_runs = 0;
 
     int32_t n_tokens;
 

@@ -1,35 +1,37 @@
 #include "server-context.h"
-#include "server-chat.h"
-#include "server-common.h"
-#include "server-http.h"
-#include "server-task.h"
-#include "server-queue.h"
-#include "server-schema.h"
-#include "server-stream.h"
+#include "../../src/llama-ext.h"
 
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
 #include "log.h"
-#include "sampling.h"
-#include "speculative.h"
-#include "mtmd.h"
 #include "mtmd-helper.h"
+#include "mtmd.h"
+#include "sampling.h"
+#include "server-chat.h"
+#include "server-common.h"
+#include "server-http.h"
+#include "server-queue.h"
+#include "server-schema.h"
+#include "server-stream.h"
+#include "server-task.h"
+#include "speculative.h"
 
 #include <algorithm>
 #include <atomic>
-#include <cstddef>
+#include <chrono>
 #include <cinttypes>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <memory>
 #include <filesystem>
-#include <utility>
 #include <fstream>
-#include <cstdlib>
-#include <chrono>
+#include <memory>
+#include <mutex>
 #include <thread>
+#include <utility>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -55,6 +57,11 @@ static int64_t server_env_i64(const char * name, int64_t fallback) {
         return fallback;
     }
     return parsed;
+}
+
+static int64_t server_system_time_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
 }
 
 static bool server_should_log_embedding_layers_profile(size_t prompts, int64_t total_ms) {
@@ -116,6 +123,14 @@ enum slot_state {
 };
 
 struct server_slot; // forward declaration
+
+struct embedding_bf16_arena_pool_state {
+    std::mutex                         mutex;
+    std::vector<std::vector<uint16_t>> available;
+    size_t                             max_cached = 1;
+    std::atomic<uint64_t>              hits{ 0 };
+    std::atomic<uint64_t>              misses{ 0 };
+};
 
 struct server_batch {
     llama_batch batch;
@@ -442,6 +457,10 @@ struct server_slot {
             return false;
         }
         if (has_embedding_layers && task->params.embedding_layer_indices != other_slot.task->params.embedding_layer_indices) {
+            return false;
+        }
+        if (task->params.embedding_bf16 != other_slot.task->params.embedding_bf16 ||
+            task->params.embedding_only != other_slot.task->params.embedding_only) {
             return false;
         }
 
@@ -936,6 +955,13 @@ public:
         mtmd_helper_log_set(common_log_default_callback, nullptr);
     }
 
+    std::pair<uint64_t, uint64_t> get_embedding_bf16_arena_pool_counts() const {
+        return {
+            embedding_bf16_arena_pool->hits.load(std::memory_order_relaxed),
+            embedding_bf16_arena_pool->misses.load(std::memory_order_relaxed),
+        };
+    }
+
     ~server_context_impl() {
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
@@ -989,13 +1015,6 @@ private:
 
     json json_ui_settings = json::object();
 
-    struct embedding_layer_capture {
-        int32_t layer = -1;
-        int64_t n_embd = 0;
-        int64_t n_tokens = 0;
-        std::vector<float> data;
-    };
-
     struct embedding_layer_slot_layout {
         int32_t slot_id = -1;
         int32_t output_offset = 0;
@@ -1014,13 +1033,15 @@ private:
     struct embedding_layer_capture_state {
         bool active = false;
         std::vector<int32_t> layers;
-        std::vector<std::string> layer_names;
-        std::vector<embedding_layer_capture> captures;
+        const uint16_t *              final_data = nullptr;
+        std::vector<const uint16_t *> layer_data;
         embedding_layer_decode_layout layout;
         std::string error;
     };
 
     embedding_layer_capture_state embedding_layers_capture;
+    std::shared_ptr<embedding_bf16_arena_pool_state> embedding_bf16_arena_pool =
+        std::make_shared<embedding_bf16_arena_pool_state>();
 
     // Necessary similarity of prompt for slot selection
     float slot_prompt_similarity = 0.0f;
@@ -1033,107 +1054,45 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
-    static bool embedding_layers_eval_callback(ggml_tensor * t, bool ask, void * user_data) {
-        auto * ctx = static_cast<server_context_impl *>(user_data);
-        GGML_ASSERT(ctx != nullptr);
-        return ctx->capture_embedding_layer_tensor(t, ask);
-    }
-
-    bool capture_embedding_layer_tensor(ggml_tensor * t, bool ask) {
-        auto & state = embedding_layers_capture;
-        if (!state.active || t == nullptr || !state.error.empty()) {
-            return false;
-        }
-
-        const char * name = ggml_get_name(t);
-        if (name == nullptr) {
-            return false;
-        }
-
-        int match = -1;
-        for (int i = 0; i < (int) state.layer_names.size(); ++i) {
-            if (state.layer_names[i] == name) {
-                match = i;
-                break;
-            }
-        }
-        if (match < 0) {
-            return false;
-        }
-        if (ask) {
-            return true;
-        }
-
-        append_embedding_layer_tensor(state.captures[match], t);
-        return true;
-    }
-
-    void append_embedding_layer_tensor(embedding_layer_capture & capture, const ggml_tensor * t) {
-        if (!ggml_is_contiguous(t)) {
-            capture_error(string_format("tensor '%s' is not contiguous", ggml_get_name(t)));
-            return;
-        }
-
-        const int64_t n_embd = t->ne[0];
-        if (n_embd <= 0) {
-            capture_error(string_format("tensor '%s' has invalid hidden size %" PRId64, ggml_get_name(t), n_embd));
-            return;
-        }
-
-        const int64_t n_values = ggml_nelements(t);
-        if (n_values % n_embd != 0) {
-            capture_error(string_format("tensor '%s' has incompatible shape", ggml_get_name(t)));
-            return;
-        }
-
-        const int64_t n_tokens = n_values / n_embd;
-        if (capture.n_embd == 0) {
-            capture.n_embd = n_embd;
-        } else if (capture.n_embd != n_embd) {
-            capture_error(string_format("tensor '%s' changed hidden size from %" PRId64 " to %" PRId64,
-                        ggml_get_name(t), capture.n_embd, n_embd));
-            return;
-        }
-
-        std::vector<uint8_t> raw(ggml_nbytes(t));
-        const uint8_t * data = nullptr;
-        if (ggml_backend_buffer_is_host(t->buffer)) {
-            data = static_cast<const uint8_t *>(t->data);
-        } else {
-            ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
-            data = raw.data();
-        }
-
-        const size_t offset = capture.data.size();
-        capture.data.resize(offset + (size_t) n_values);
-        switch (t->type) {
-            case GGML_TYPE_F32:
-                {
-                    std::memcpy(capture.data.data() + offset, data, (size_t) n_values * sizeof(float));
-                } break;
-            case GGML_TYPE_F16:
-                {
-                    const auto * values = reinterpret_cast<const ggml_fp16_t *>(data);
-                    ggml_fp16_to_fp32_row(values, capture.data.data() + offset, n_values);
-                } break;
-            case GGML_TYPE_BF16:
-                {
-                    const auto * values = reinterpret_cast<const ggml_bf16_t *>(data);
-                    ggml_bf16_to_fp32_row(values, capture.data.data() + offset, n_values);
-                } break;
-            default:
-                capture.data.resize(offset);
-                capture_error(string_format("tensor '%s' has unsupported type %s", ggml_get_name(t), ggml_type_name(t->type)));
-                return;
-        }
-
-        capture.n_tokens += n_tokens;
-    }
-
     void capture_error(const std::string & message) {
         if (embedding_layers_capture.error.empty()) {
             embedding_layers_capture.error = message;
         }
+    }
+
+    std::shared_ptr<std::vector<uint16_t>> acquire_embedding_bf16_arena(size_t size) {
+        std::vector<uint16_t> arena;
+        auto                  pool = embedding_bf16_arena_pool;
+        {
+            std::lock_guard<std::mutex> lock(pool->mutex);
+            auto                        best = pool->available.end();
+            for (auto it = pool->available.begin(); it != pool->available.end(); ++it) {
+                if (it->capacity() >= size && (best == pool->available.end() || it->capacity() < best->capacity())) {
+                    best = it;
+                }
+            }
+            if (best != pool->available.end()) {
+                arena = std::move(*best);
+                pool->available.erase(best);
+            }
+        }
+        if (arena.capacity() >= size) {
+            pool->hits.fetch_add(1, std::memory_order_relaxed);
+        } else if (size > 0) {
+            pool->misses.fetch_add(1, std::memory_order_relaxed);
+        }
+        arena.resize(size);
+
+        return std::shared_ptr<std::vector<uint16_t>>(new std::vector<uint16_t>(std::move(arena)),
+                                                      [pool](std::vector<uint16_t> * returned) {
+                                                          {
+                                                              std::lock_guard<std::mutex> lock(pool->mutex);
+                                                              if (pool->available.size() < pool->max_cached) {
+                                                                  pool->available.push_back(std::move(*returned));
+                                                              }
+                                                          }
+                                                          delete returned;
+                                                      });
     }
 
     static std::string embedding_layer_list_to_string(const std::vector<int32_t> & layers) {
@@ -1143,6 +1102,35 @@ private:
             values.push_back(std::to_string(layer));
         }
         return string_join(values, ",");
+    }
+
+    static uint64_t copy_embedding_bf16_rows(
+            uint16_t * dst,
+            const uint16_t * src,
+            const std::vector<int32_t> & rows,
+            size_t cols) {
+        uint64_t memcpy_runs = 0;
+        size_t dst_row = 0;
+        while (dst_row < rows.size()) {
+            const int32_t src_row = rows[dst_row];
+            if (src_row < 0) {
+                throw std::runtime_error("BF16 embedding source row must be non-negative");
+            }
+
+            size_t run_rows = 1;
+            while (dst_row + run_rows < rows.size() &&
+                   rows[dst_row + run_rows] == src_row + (int32_t) run_rows) {
+                run_rows++;
+            }
+
+            std::memcpy(
+                dst + dst_row * cols,
+                src + (size_t) src_row * cols,
+                run_rows * cols * sizeof(uint16_t));
+            memcpy_runs++;
+            dst_row += run_rows;
+        }
+        return memcpy_runs;
     }
 
     embedding_layer_decode_layout build_embedding_layer_decode_layout(
@@ -1181,99 +1169,61 @@ private:
                 if (slot_layout.output_count == 0) {
                     slot_layout.output_offset = layout.output_tokens;
                 }
+                slot_layout.layer_token_indices.push_back(layout.output_tokens);
                 slot_layout.output_count++;
                 layout.output_tokens++;
             }
         }
-
-        std::vector<bool> used((size_t) batch_view.n_tokens, false);
-        int32_t n_used = 0;
-        const int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
-        while (n_used < batch_view.n_tokens) {
-            std::vector<int32_t> seq_ids;
-            for (int32_t i = 0; i < batch_view.n_tokens; ++i) {
-                if (used[(size_t) i]) {
-                    continue;
-                }
-                const int32_t slot_id = batch_view.seq_id[i][0];
-                if (std::find(seq_ids.begin(), seq_ids.end(), slot_id) != seq_ids.end()) {
-                    continue;
-                }
-                seq_ids.push_back(slot_id);
-                if ((int32_t) seq_ids.size() >= n_ubatch) {
-                    break;
-                }
-            }
-            if (seq_ids.empty()) {
-                throw std::runtime_error("embedding layer capture failed to split batch tokens");
-            }
-
-            std::vector<std::vector<int32_t>> indices_by_seq(seq_ids.size());
-            while (((int32_t) indices_by_seq[0].size() + 1) * (int32_t) seq_ids.size() <= n_ubatch) {
-                std::vector<int32_t> next_indices;
-                next_indices.reserve(seq_ids.size());
-                for (const int32_t slot_id : seq_ids) {
-                    int32_t next_index = -1;
-                    for (int32_t i = 0; i < batch_view.n_tokens; ++i) {
-                        if (!used[(size_t) i] && batch_view.seq_id[i][0] == slot_id) {
-                            next_index = i;
-                            break;
-                        }
-                    }
-                    if (next_index < 0) {
-                        next_indices.clear();
-                        break;
-                    }
-                    next_indices.push_back(next_index);
-                }
-                if (next_indices.empty()) {
-                    break;
-                }
-
-                for (size_t seq = 0; seq < next_indices.size(); ++seq) {
-                    const int32_t index = next_indices[seq];
-                    indices_by_seq[seq].push_back(index);
-                    used[(size_t) index] = true;
-                    n_used++;
-                }
-            }
-
-            for (const auto & indices : indices_by_seq) {
-                for (const int32_t index : indices) {
-                    const int32_t src_token = layout.raw_tokens;
-                    layout.raw_tokens++;
-                    const int32_t slot_id = batch_view.seq_id[index][0];
-                    if (batch_view.logits[index]) {
-                        get_slot_layout(slot_id).layer_token_indices.push_back(src_token);
-                    }
-                }
-            }
-        }
+        layout.raw_tokens = batch_view.n_tokens;
 
         return layout;
     }
 
     void begin_embedding_layer_capture(const embedding_layer_decode_layout & layout) {
         auto & state = embedding_layers_capture;
+        const int32_t     n_layer = llama_model_n_layer(model_tgt);
+        std::vector<bool> enabled((size_t) n_layer, false);
+        for (const int32_t layer : layout.layers) {
+            if (layer < 0 || layer >= n_layer) {
+                throw std::runtime_error(string_format("embedding layer %d is out of range", layer));
+            }
+            enabled[(size_t) layer] = true;
+        }
+        for (int32_t layer = 0; layer < n_layer; ++layer) {
+            llama_set_embeddings_layer_out(ctx_tgt, (uint32_t) layer, enabled[(size_t) layer]);
+        }
         if (layout.layers.empty() || layout.output_tokens <= 0) {
-            state.active = false;
+            state = embedding_layer_capture_state();
             return;
         }
 
         state = embedding_layer_capture_state();
         state.layers = layout.layers;
         state.layout = layout;
-        state.layer_names.reserve(state.layers.size());
-        state.captures.reserve(state.layers.size());
-        for (const int32_t layer : state.layers) {
-            state.layer_names.push_back(string_format("l_out-%d", layer));
-            auto & capture = state.captures.emplace_back();
-            capture.layer = layer;
-        }
+        state.layer_data.resize(state.layers.size(), nullptr);
         state.active = true;
 
         SRV_INF("embedding_layers_decode slots=%zu output_tokens=%d layers=%s\n",
                 state.layout.slots.size(), state.layout.output_tokens, embedding_layer_list_to_string(state.layers).c_str());
+    }
+
+    void finish_embedding_layer_capture(bool include_final_bf16) {
+        auto & state = embedding_layers_capture;
+        if (!state.active || !state.error.empty()) {
+            return;
+        }
+
+        std::vector<uint32_t> layer_ids;
+        layer_ids.reserve(state.layers.size());
+        for (const int32_t layer : state.layers) {
+            layer_ids.push_back((uint32_t) layer);
+        }
+
+        if (!llama_get_embeddings_bf16_outputs(ctx_tgt, layer_ids.data(), layer_ids.size(),
+                                               include_final_bf16 ? &state.final_data : nullptr,
+                                               state.layer_data.data())) {
+            capture_error("failed to read BF16 embedding graph outputs");
+        }
     }
 
     void end_embedding_layer_capture() {
@@ -1380,9 +1330,16 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
-        params_base.cb_eval = embedding_layers_eval_callback;
-        params_base.cb_eval_user_data = this;
+        params_base.cb_eval = nullptr;
+        params_base.cb_eval_user_data = nullptr;
         params_base.n_outputs_max = server_n_outputs_max(params_base);
+        {
+            std::lock_guard<std::mutex> lock(embedding_bf16_arena_pool->mutex);
+            embedding_bf16_arena_pool->max_cached = std::max(1, params_base.n_parallel);
+            if (embedding_bf16_arena_pool->available.size() > embedding_bf16_arena_pool->max_cached) {
+                embedding_bf16_arena_pool->available.resize(embedding_bf16_arena_pool->max_cached);
+            }
+        }
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
@@ -1883,7 +1840,9 @@ private:
 
             } catch (const std::exception & e) {
                 SRV_ERR("%s: chat template parsing error: %s\n", __func__, e.what());
-                SRV_ERR("%s: please consider disabling jinja via --no-jinja, or use a custom chat template via --chat-template\n", __func__);
+                SRV_ERR(
+                    "%s: please consider disabling jinja via --no-jinja, or use a custom chat template via "
+                    "--chat-template\n", __func__);
                 SRV_ERR("%s: for example: --no-jinja --chat-template chatml\n", __func__);
                 return false;
             }
@@ -2103,7 +2062,9 @@ private:
 
         const int64_t now_ms = ggml_time_ms();
         if (now_ms - embedding_admission_last_log_ms >= 1000) {
-            SRV_INF("embedding_layers admission defer active_slots=%lld active_tokens=%lld task_tokens=%lld target_slots=%lld target_tokens=%lld queued_tasks=%zu deferred_tasks=%zu\n",
+            SRV_INF(
+                "embedding_layers admission defer active_slots=%lld active_tokens=%lld task_tokens=%lld "
+                "target_slots=%lld target_tokens=%lld queued_tasks=%zu deferred_tasks=%zu\n",
                     (long long) active_slots, (long long) active_tokens, (long long) task_tokens,
                     (long long) target_slots, (long long) target_tokens,
                     queue_tasks.queue_tasks_size(), deferred_tasks);
@@ -2341,7 +2302,9 @@ private:
             slot.stop           = STOP_TYPE_LIMIT;
             slot.has_next_token = false;
 
-            SLT_DBG(slot, "stopped due to running out of context capacity, prompt.n_tokens() = %d, task.n_tokens = %d, n_decoded = %d, n_ctx = %d\n",
+            SLT_DBG(slot,
+                    "stopped due to running out of context capacity, prompt.n_tokens() = %d, task.n_tokens = %d, "
+                    "n_decoded = %d, n_ctx = %d\n",
                     slot.prompt.n_tokens(), slot.task->n_tokens(), slot.n_decoded, slot.n_ctx);
         }
 
@@ -2619,36 +2582,61 @@ private:
         res->res_type  = slot.task->params.res_type;
 
         const int n_embd_out = llama_model_n_embd_out(model_tgt);
+        const bool use_bf16   = slot.task->params.embedding_bf16;
+        const int64_t bf16_pack_start_ms = use_bf16 ? ggml_time_ms() : 0;
 
-        std::vector<float> embd_res(n_embd_out, 0.0f);
+        std::vector<int32_t> output_indices;
+        output_indices.reserve((size_t) batch.n_tokens);
 
         for (int i = 0; i < batch.n_tokens; ++i) {
-            if (!batch.logits[i] || batch.seq_id[i][0] != slot.id) {
-                continue;
+            if (batch.logits[i] && batch.seq_id[i][0] == slot.id) {
+                output_indices.push_back(i);
+            }
+        }
+
+        if (use_bf16) {
+            auto & state = embedding_layers_capture;
+            if (!state.error.empty() || state.final_data == nullptr) {
+                send_error(slot, "failed to read final BF16 embedding: " + state.error);
+                state = embedding_layer_capture_state();
+                return;
             }
 
-            const float * embd = nullptr;
-            if (llama_pooling_type(slot.ctx_tgt) == LLAMA_POOLING_TYPE_NONE) {
-                embd = llama_get_embeddings_ith(slot.ctx_tgt, i);
-            } else {
-                embd = llama_get_embeddings_seq(slot.ctx_tgt, batch.seq_id[i][0]);
+            const size_t matrix_size  = output_indices.size() * (size_t) n_embd_out;
+            const size_t matrix_count = 1 + slot.task->params.embedding_layer_indices.size();
+            res->embedding_bf16_arena = acquire_embedding_bf16_arena(matrix_count * matrix_size);
+            auto & arena              = *res->embedding_bf16_arena;
+            res->embedding_bf16       = { (uint32_t) output_indices.size(), (uint32_t) n_embd_out, 0 };
+            res->embedding_bf16_pack_memcpy_runs += copy_embedding_bf16_rows(
+                arena.data(), state.final_data, output_indices, (size_t) n_embd_out);
+            res->embedding_bf16_pack_bytes += matrix_size * sizeof(uint16_t);
+        } else {
+            std::vector<float> embd_res(n_embd_out, 0.0f);
+            for (const int32_t i : output_indices) {
+                const float * embd = nullptr;
+                if (llama_pooling_type(slot.ctx_tgt) == LLAMA_POOLING_TYPE_NONE) {
+                    embd = llama_get_embeddings_ith(slot.ctx_tgt, i);
+                } else {
+                    embd = llama_get_embeddings_seq(slot.ctx_tgt, batch.seq_id[i][0]);
+                }
+
+                if (embd == nullptr) {
+                    SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n",
+                            batch.token[i], batch.seq_id[i][0]);
+
+                    res->embedding.push_back(std::vector<float>(n_embd_out, 0.0f));
+                    continue;
+                }
+
+                // normalize only when there is pooling
+                if (llama_pooling_type(slot.ctx_tgt) != LLAMA_POOLING_TYPE_NONE) {
+                    common_embd_normalize(embd, embd_res.data(), n_embd_out, slot.task->params.embd_normalize);
+                    res->embedding.push_back(embd_res);
+                    break;
+                }
+
+                res->embedding.emplace_back(embd, embd + n_embd_out);
             }
-
-            if (embd == nullptr) {
-                SLT_ERR(slot, "failed to get embeddings, token = %d, seq_id = %d\n", batch.token[i], batch.seq_id[i][0]);
-
-                res->embedding.push_back(std::vector<float>(n_embd_out, 0.0f));
-                continue;
-            }
-
-            // normalize only when there is pooling
-            if (llama_pooling_type(slot.ctx_tgt) != LLAMA_POOLING_TYPE_NONE) {
-                common_embd_normalize(embd, embd_res.data(), n_embd_out, slot.task->params.embd_normalize);
-                res->embedding.push_back(embd_res);
-                break;
-            }
-
-            res->embedding.emplace_back(embd, embd + n_embd_out);
         }
 
         if (!slot.task->params.embedding_layer_indices.empty()) {
@@ -2665,7 +2653,7 @@ private:
                 return;
             }
 
-            const int64_t n_tokens = (int64_t) res->embedding.size();
+            const int64_t n_tokens = (int64_t) output_indices.size();
             if (slot_layout->output_count != n_tokens) {
                 send_error(slot, string_format("embedding layer slot token count is %d, expected %" PRId64,
                             slot_layout->output_count, n_tokens));
@@ -2673,24 +2661,17 @@ private:
                 return;
             }
             for (const int32_t layer : slot.task->params.embedding_layer_indices) {
-                auto capture_it = std::find_if(state.captures.begin(), state.captures.end(),
-                    [layer](const embedding_layer_capture & capture) {
-                        return capture.layer == layer;
-                    });
-                if (capture_it == state.captures.end() || capture_it->data.empty()) {
+                auto layer_it = std::find(state.layers.begin(), state.layers.end(), layer);
+                if (layer_it == state.layers.end()) {
                     send_error(slot, string_format("failed to capture embedding layer %d", layer));
                     state = embedding_layer_capture_state();
                     return;
                 }
-                if (capture_it->n_embd != n_embd_out) {
-                    send_error(slot, string_format("embedding layer %d hidden size is %" PRId64 ", expected %d",
-                                layer, capture_it->n_embd, n_embd_out));
-                    state = embedding_layer_capture_state();
-                    return;
-                }
-                if (capture_it->n_tokens != state.layout.raw_tokens) {
-                    send_error(slot, string_format("embedding layer %d token count is %" PRId64 ", expected %" PRId64,
-                                layer, capture_it->n_tokens, (int64_t) state.layout.raw_tokens));
+                const size_t     layer_pos  = (size_t) std::distance(state.layers.begin(), layer_it);
+                const uint16_t * layer_data = state.layer_data[layer_pos];
+                if (layer_data == nullptr) {
+                    send_error(slot, string_format("embedding layer %d output is null",
+                                layer));
                     state = embedding_layer_capture_state();
                     return;
                 }
@@ -2703,12 +2684,24 @@ private:
 
                 server_task_result_embd::layer_embedding layer_result;
                 layer_result.layer = layer;
-                layer_result.embedding.reserve((size_t) n_tokens);
-                for (int64_t token = 0; token < n_tokens; ++token) {
-                    const int64_t src_token = slot_layout->layer_token_indices[(size_t) token];
-                    const auto begin = capture_it->data.begin() + src_token * n_embd_out;
-                    const auto end   = begin + n_embd_out;
-                    layer_result.embedding.emplace_back(begin, end);
+                if (use_bf16) {
+                    const size_t matrix_size    = (size_t) n_tokens * n_embd_out;
+                    const size_t matrix_offset  = (1 + res->embedding_layers.size()) * matrix_size;
+                    layer_result.embedding_bf16 = { (uint32_t) n_tokens, (uint32_t) n_embd_out, matrix_offset };
+                    res->embedding_bf16_pack_memcpy_runs += copy_embedding_bf16_rows(
+                        res->embedding_bf16_arena->data() + matrix_offset,
+                        layer_data,
+                        slot_layout->layer_token_indices,
+                        (size_t) n_embd_out);
+                    res->embedding_bf16_pack_bytes += matrix_size * sizeof(uint16_t);
+                } else {
+                    layer_result.embedding.reserve((size_t) n_tokens);
+                    for (int64_t token = 0; token < n_tokens; ++token) {
+                        const int64_t src_token = slot_layout->layer_token_indices[(size_t) token];
+                        const auto * src = reinterpret_cast<const ggml_bf16_t *>(layer_data + src_token * n_embd_out);
+                        auto & row = layer_result.embedding.emplace_back((size_t) n_embd_out);
+                        ggml_bf16_to_fp32_row(src, row.data(), n_embd_out);
+                    }
                 }
                 res->embedding_layers.push_back(std::move(layer_result));
             }
@@ -2717,6 +2710,11 @@ private:
             if (embedding_layer_capture_consumed()) {
                 state = embedding_layer_capture_state();
             }
+        }
+
+        if (use_bf16) {
+            res->embedding_bf16_pack_ms = (uint64_t) std::max<int64_t>(
+                0, ggml_time_ms() - bf16_pack_start_ms);
         }
 
         SLT_DBG(slot, "%s", "sending embeddings\n");
@@ -2908,12 +2906,18 @@ private:
                         break;
                     }
 
+                    // Embedding-only prefill does not benefit from caching idle-slot KV states.
+                    const bool skip_idle_slot_cache =
+                        task.type == SERVER_TASK_TYPE_EMBEDDING && task.params.embedding_only;
+
                     if (task.is_parent()) {
                         // try getting free slots for all child tasks
                         size_t n_child_tasks = task.child_tasks.size();
                         std::vector<server_slot *> child_slots = get_free_slots(n_child_tasks, slot->id);
                         if (child_slots.size() < n_child_tasks) {
-                            SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
+                            SRV_DBG(
+                                "not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, "
+                                "id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
                             queue_tasks.defer(std::move(task));
                             break;
                         }
@@ -2926,7 +2930,7 @@ private:
                         break; // drop the task
                     }
 
-                    if (params_base.cache_idle_slots) {
+                    if (params_base.cache_idle_slots && !skip_idle_slot_cache) {
                         for (auto & slot : slots) {
                             if (!slot.is_processing()) {
                                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
@@ -3082,7 +3086,9 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SLOT_RESTORE:
                 {
-                    if (!check_no_mtmd(task.id)) break;
+                    if (!check_no_mtmd(task.id)) {
+                        break;
+                    }
                     const int id_slot = task.slot_action.id_slot;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
@@ -3405,7 +3411,9 @@ private:
                 return false;
             }
             if (embedding_tail_defer_count >= max_defer) {
-                SRV_INF("embedding_layers admission tail proceed slots=%d tokens=%lld idle_slots=%d queued_tasks=%zu deferred_tasks=%zu defer_count=%d target_slots=%lld target_tokens=%lld max_defer=%lld\n",
+                SRV_INF(
+                    "embedding_layers admission tail proceed slots=%d tokens=%lld idle_slots=%d queued_tasks=%zu "
+                    "deferred_tasks=%zu defer_count=%d target_slots=%lld target_tokens=%lld max_defer=%lld\n",
                         active_embedding_slots, (long long) active_embedding_tokens, idle_slots, queued_tasks, deferred_tasks,
                         embedding_tail_defer_count, (long long) admission_target_slots, (long long) admission_target_tokens,
                         (long long) max_defer);
@@ -3425,7 +3433,10 @@ private:
 
             if (queued_tasks == 0) {
                 if (embedding_tail_defer_count >= empty_max_defer) {
-                    SRV_INF("embedding_layers admission tail empty proceed slots=%d tokens=%lld idle_slots=%d queued_tasks=%zu deferred_tasks=%zu defer_count=%d target_slots=%lld target_tokens=%lld empty_max_defer=%lld\n",
+                    SRV_INF(
+                        "embedding_layers admission tail empty proceed slots=%d tokens=%lld idle_slots=%d "
+                        "queued_tasks=%zu deferred_tasks=%zu defer_count=%d target_slots=%lld target_tokens=%lld "
+                        "empty_max_defer=%lld\n",
                             active_embedding_slots, (long long) active_embedding_tokens, idle_slots, queued_tasks, deferred_tasks,
                             embedding_tail_defer_count, (long long) admission_target_slots, (long long) admission_target_tokens,
                             (long long) empty_max_defer);
@@ -3436,7 +3447,10 @@ private:
 
             embedding_tail_defer_count++;
             embedding_tail_boost_next_decode = false;
-            SRV_INF("embedding_layers admission tail empty defer slots=%d tokens=%lld idle_slots=%d queued_tasks=%zu deferred_tasks=%zu wait_ms=%lld defer_count=%d target_slots=%lld target_tokens=%lld empty_max_defer=%lld\n",
+            SRV_INF(
+                    "embedding_layers admission tail empty defer slots=%d tokens=%lld idle_slots=%d queued_tasks=%zu "
+                    "deferred_tasks=%zu wait_ms=%lld defer_count=%d target_slots=%lld target_tokens=%lld "
+                    "empty_max_defer=%lld\n",
                         active_embedding_slots, (long long) active_embedding_tokens, idle_slots, queued_tasks, deferred_tasks,
                         (long long) wait_ms, embedding_tail_defer_count, (long long) admission_target_slots,
                         (long long) admission_target_tokens, (long long) empty_max_defer);
@@ -3445,7 +3459,9 @@ private:
 
             embedding_tail_defer_count++;
             embedding_tail_boost_next_decode = false;
-            SRV_INF("embedding_layers admission tail defer slots=%d tokens=%lld idle_slots=%d queued_tasks=%zu deferred_tasks=%zu wait_ms=%lld defer_count=%d target_slots=%lld target_tokens=%lld max_defer=%lld\n",
+            SRV_INF(
+                "embedding_layers admission tail defer slots=%d tokens=%lld idle_slots=%d queued_tasks=%zu "
+                "deferred_tasks=%zu wait_ms=%lld defer_count=%d target_slots=%lld target_tokens=%lld max_defer=%lld\n",
                     active_embedding_slots, (long long) active_embedding_tokens, idle_slots, queued_tasks, deferred_tasks,
                     (long long) wait_ms, embedding_tail_defer_count, (long long) admission_target_slots,
                     (long long) admission_target_tokens, (long long) max_defer);
@@ -3489,7 +3505,9 @@ private:
             effective_max_defer = low_slot_max_defer;
         }
         if (embedding_tail_defer_count >= effective_max_defer) {
-            SRV_INF("embedding_layers tail proceed slots=%d idle_slots=%d defer_count=%d min_slots=%lld max_defer=%lld low_slot_threshold=%lld low_slot_max_defer=%lld\n",
+            SRV_INF(
+                "embedding_layers tail proceed slots=%d idle_slots=%d defer_count=%d min_slots=%lld max_defer=%lld "
+                "low_slot_threshold=%lld low_slot_max_defer=%lld\n",
                     active_embedding_slots, idle_slots, embedding_tail_defer_count, (long long) min_slots,
                     (long long) effective_max_defer, (long long) low_slot_threshold, (long long) low_slot_max_defer);
             embedding_tail_defer_count = 0;
@@ -3513,7 +3531,10 @@ private:
 
         embedding_tail_defer_count++;
         embedding_tail_boost_next_decode = false;
-        SRV_INF("embedding_layers tail defer slots=%d idle_slots=%d queued_tasks=%zu deferred_tasks=%zu wait_ms=%lld idle_wait_ms=%lld defer_count=%d min_slots=%lld max_defer=%lld low_slot_threshold=%lld low_slot_max_defer=%lld\n",
+        SRV_INF(
+            "embedding_layers tail defer slots=%d idle_slots=%d queued_tasks=%zu deferred_tasks=%zu wait_ms=%lld "
+            "idle_wait_ms=%lld defer_count=%d min_slots=%lld max_defer=%lld low_slot_threshold=%lld "
+            "low_slot_max_defer=%lld\n",
                 active_embedding_slots, idle_slots, queued_tasks, deferred_tasks, (long long) wait_ms, (long long) idle_wait_ms,
                 embedding_tail_defer_count, (long long) min_slots, (long long) effective_max_defer,
                 (long long) low_slot_threshold, (long long) low_slot_max_defer);
@@ -3772,7 +3793,9 @@ private:
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
 
-                    SLT_DBG(slot, "created speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %d, size = %.3f MiB, draft = %.3f MiB)\n",
+                    SLT_DBG(slot,
+                            "created speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %d, size = %.3f "
+                            "MiB, draft = %.3f MiB)\n",
                             ckpt.pos_min, ckpt.pos_max, slot.prompt.n_tokens(),
                             (float) ckpt.size() / 1024 / 1024,
                             (float) ckpt.data_dft.size() / 1024 / 1024);
@@ -3910,7 +3933,9 @@ private:
 
                                 // if there is an alora invoked, don't cache after the invocation start
                                 if (slot.alora_invocation_start > 0) {
-                                    SLT_DBG(slot, "only caching to alora invocation start (n_past = %d, alora_invocation_start = %d)\n", n_past, slot.alora_invocation_start);
+                                    SLT_DBG(slot,
+                                            "only caching to alora invocation start (n_past = %d, "
+                                            "alora_invocation_start = %d)\n", n_past, slot.alora_invocation_start);
                                     n_past = std::min(n_past, slot.alora_invocation_start - 1);
                                 }
 
@@ -3949,7 +3974,9 @@ private:
                                         }
 
                                         if (n_match >= (size_t) n_cache_reuse) {
-                                            SLT_TRC(slot, "reusing chunk with size %zu, shifting KV cache [%zu, %zu) -> [%zu, %zu)\n", n_match, head_c, head_c + n_match, head_p, head_p + n_match);
+                                            SLT_TRC(slot,
+                                                    "reusing chunk with size %zu, shifting KV cache [%zu, %zu) -> "
+                                                    "[%zu, %zu)\n", n_match, head_c, head_c + n_match, head_p, head_p + n_match);
                                             //for (size_t i = head_p; i < head_p + n_match; i++) {
                                             //    SLT_DBG(slot, "cache token %3zu: %6d '%s'\n", i, prompt_tokens[i], common_token_to_piece(ctx_tgt, prompt_tokens[i]).c_str());
                                             //}
@@ -3995,7 +4022,9 @@ private:
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                                 if (pos_min == -1) {
                                     SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
-                                    GGML_ABORT("pos_min == -1, but n_past > 0 - should not happen: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");
+                                    GGML_ABORT(
+                                        "pos_min == -1, but n_past > 0 - should not happen: "
+                                        "https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");
                                 }
 
                                 // when the prompt prefix does not match, print the tokens around the mismatch
@@ -4068,11 +4097,15 @@ private:
 
                                         pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
                                         n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
-                                        SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
+                                        SLT_TRC(slot,
+                                                "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = "
+                                                "%" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
                                     }
 
                                     if (do_reset) {
-                                        SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
+                                        SLT_TRC(slot,
+                                            "forcing full prompt re-processing due to lack of cache data (likely due "
+                                            "to SWA or hybrid/recurrent memory, see %s)\n",
                                                 "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
                                         pos_next = 0;
                                         n_past = 0;
@@ -4085,7 +4118,9 @@ private:
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                     const auto & cur = *it;
                                     if (cur.pos_max > pos_next) {
-                                        SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
+                                        SLT_TRC(slot,
+                                                "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, "
+                                                "n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
                                         it = slot.prompt.checkpoints.erase(it);
                                     } else {
                                         ++it;
@@ -4096,7 +4131,9 @@ private:
 
                         // [TAG_PROMPT_LOGITS]
                         if (n_past == slot.task->n_tokens() && n_past > 0) {
-                            SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
+                            SLT_WRN(slot,
+                                    "need to evaluate at least 1 token for each active slot (n_past = %d, "
+                                    "task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
                             n_past--;
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
@@ -4145,7 +4182,9 @@ private:
                     // processed without the adapter in a separate batch, then
                     // the adapter needs to be enabled for the remaining tokens.
                     if (lora_all_alora(slot.lora) && slot.alora_invocation_start - 1 > slot.prompt.n_tokens()) {
-                        SLT_DBG(slot, "processing pre-alora tokens without the adapter (n_tokens = %d, alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
+                        SLT_DBG(slot,
+                                "processing pre-alora tokens without the adapter (n_tokens = %d, "
+                                "alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
                         const auto & enabled_loras = lora_get_enabled_ids(slot.lora);
                         GGML_ASSERT(enabled_loras.size() == 1);
                         alora_scale = slot.lora[enabled_loras[0]].scale;
@@ -4354,7 +4393,11 @@ private:
                 slot_batched->lora[alora_disabled_id].scale = alora_scale;
             }
 
-            llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+            const bool embedding_bf16 = slot_batched->task->params.embedding_bf16;
+
+            llama_set_embeddings(ctx_tgt, slot_batched->need_embd() && !embedding_bf16);
+            llama_set_embeddings_bf16(ctx_tgt, slot_batched->need_embd() && embedding_bf16);
+            llama_set_embeddings_only(ctx_tgt, slot_batched->task->params.embedding_only);
         }
 
         if (batch.size() == 0) {
@@ -4396,18 +4439,48 @@ private:
         const int64_t t_decode_start_ms = ggml_time_ms();
         embedding_layer_capture_guard layer_capture_guard(*this, embedding_layer_layout);
         const int ret = llama_decode(ctx_tgt, batch_view);
+        llama_embedding_output_stats  output_stats;
+        bool                          output_stats_available = false;
+        if (ret == 0 && !embedding_layer_layout.layers.empty()) {
+            finish_embedding_layer_capture(slot_batched != nullptr && slot_batched->task->params.embedding_bf16);
+            output_stats_available = llama_get_last_embedding_output_stats(ctx_tgt, &output_stats);
+            if (output_stats_available && output_stats.host_buffer_pinned == 0) {
+                SRV_ERR("%s", "embedding_layers decode completed but output buffer is not CUDA pinned - refusing results\n");
+                for (auto & slot : slots) {
+                    if (slot.is_processing()) {
+                        send_error(slot, "output buffer is not CUDA pinned host memory");
+                        slot.release();
+                        slot.prompt_clear(false);
+                    }
+                }
+                throw std::runtime_error("output buffer is not CUDA pinned host memory");
+            }
+        }
         const int64_t t_decode_end_ms = ggml_time_ms();
         if (!embedding_layer_layout.layers.empty()) {
             const int64_t decode_ms = t_decode_end_ms - t_decode_start_ms;
             if (server_should_log_embedding_layers_decode_profile(embedding_layer_layout.slots.size(), decode_ms)) {
-                SRV_INF("embedding_layers decode slots=%zu batch_tokens=%d raw_tokens=%d output_tokens=%d layers=%zu decode_ms=%lld queue_wait_avg_ms=%lld queue_wait_max_ms=%lld slot_tokens_max=%lld n_batch=%d n_ubatch=%d\n",
-                        embedding_layer_layout.slots.size(), batch_view.n_tokens,
-                        embedding_layer_layout.raw_tokens, embedding_layer_layout.output_tokens,
-                        embedding_layer_layout.layers.size(), (long long) decode_ms,
-                        (long long) (embedding_queue_wait_count > 0 ? embedding_queue_wait_sum_ms / embedding_queue_wait_count : 0),
-                        (long long) embedding_queue_wait_max_ms,
-                        (long long) embedding_slot_tokens_max,
-                        llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt));
+                SRV_INF(
+                    "embedding_layers decode timestamp_ns=%lld slots=%zu batch_tokens=%d raw_tokens=%d "
+                    "output_tokens=%d "
+                    "layers=%zu decode_ms=%lld queue_wait_avg_ms=%lld queue_wait_max_ms=%lld slot_tokens_max=%lld "
+                    "n_batch=%d n_ubatch=%d stats_available=%d ubatches=%llu graph_computes=%llu d2h_copies=%llu "
+                    "d2h_bytes=%llu output_syncs=%llu host_buffer_resizes=%llu host_buffer_pinned=%llu "
+                    "eval_callback_enabled=%d\n",
+                    (long long) server_system_time_ns(),
+                    embedding_layer_layout.slots.size(), batch_view.n_tokens,
+                    embedding_layer_layout.raw_tokens, embedding_layer_layout.output_tokens,
+                    embedding_layer_layout.layers.size(), (long long) decode_ms,
+                    (long long) (embedding_queue_wait_count > 0 ? embedding_queue_wait_sum_ms / embedding_queue_wait_count : 0),
+                    (long long) embedding_queue_wait_max_ms,
+                    (long long) embedding_slot_tokens_max,
+                    llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt), output_stats_available ? 1 : 0,
+                    (unsigned long long) output_stats.ubatch_count,
+                    (unsigned long long) output_stats.graph_compute_count,
+                    (unsigned long long) output_stats.d2h_copy_count, (unsigned long long) output_stats.d2h_bytes,
+                    (unsigned long long) output_stats.output_sync_count,
+                    (unsigned long long) output_stats.host_buffer_resize_count,
+                    (unsigned long long) output_stats.host_buffer_pinned, params_base.cb_eval != nullptr ? 1 : 0);
             }
         }
 
@@ -4458,7 +4531,9 @@ private:
                 n_batch /= 2;
             }
 
-            SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
+            SRV_WRN(
+                "failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, "
+                "ret = %d\n", off, n_batch, ret);
 
             return false; // retry with the updated n_batch
         }
@@ -6131,6 +6206,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_embedding_layers_imp
         res->error(format_error_response("The /embedding_layers endpoint requires pooling type 'none'", ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
+    if (!llama_model_supports_embeddings_layer_out(ctx_server.model_tgt)) {
+        res->error(format_error_response("The /embedding_layers endpoint only supports Gemma4 graph outputs",
+                                         ERROR_TYPE_NOT_SUPPORTED));
+        return res;
+    }
 
     const json body = json::parse(req.body);
     if (!body.contains("content")) {
@@ -6169,7 +6249,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_embedding_layers_imp
             binary_bf16_response = true;
             binary_contiguous_response = true;
         } else if (response_format != "json") {
-            res->error(format_error_response("\"response_format\" must be \"json\", \"binary\", \"binary_bf16\", \"binary_contiguous\", or \"binary_bf16_contiguous\"", ERROR_TYPE_INVALID_REQUEST));
+            res->error(format_error_response("\"response_format\" must be \"json\", \"binary\", \"binary_bf16\", "
+                                      "\"binary_contiguous\", or \"binary_bf16_contiguous\"", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
     }
@@ -6218,6 +6299,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_embedding_layers_imp
         res->error(format_error_response("\"layers\" must be an array of integers or \"all\"", ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
+    if (layer_indices.empty()) {
+        res->error(format_error_response("\"layers\" must not be empty", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
 
     const bool content_is_array = body.at("content").is_array();
     int32_t max_tokens = 0;
@@ -6235,7 +6320,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_embedding_layers_imp
     }
 
     const int64_t t_tokenize_start_ms = ggml_time_ms();
-    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, body.at("content"), true, true);
+    const bool    add_special         = json_value(body, "add_special", true);
+    const bool    parse_special       = json_value(body, "parse_special", true);
+    auto tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, body.at("content"), add_special, parse_special);
     const int64_t t_tokenize_end_ms = ggml_time_ms();
     if (tokenized_prompts.empty()) {
         res->error(format_error_response("Input content cannot be empty", ERROR_TYPE_INVALID_REQUEST));
@@ -6279,6 +6366,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_embedding_layers_imp
             task.t_enqueue_ms = t_post_start_ms;
             task.params.res_type = TASK_RESPONSE_TYPE_NONE;
             task.params.embedding_layer_indices = layer_indices;
+            task.params.embedding_bf16          = binary_bf16_response;
+            task.params.embedding_only          = true;
             tasks.push_back(std::move(task));
         }
         rd.post_tasks(std::move(tasks));
@@ -6302,10 +6391,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_embedding_layers_imp
         });
 
     size_t output_tokens_for_log = 0;
+    uint64_t bf16_pack_ms = 0;
+    uint64_t bf16_pack_bytes = 0;
+    uint64_t bf16_pack_memcpy_runs = 0;
     for (const auto & result_ptr : all_results.results) {
         auto * result = dynamic_cast<server_task_result_embd *>(result_ptr.get());
         GGML_ASSERT(result != nullptr);
-        output_tokens_for_log += result->embedding.size();
+        output_tokens_for_log += result->embedding_bf16.empty() ? result->embedding.size() : result->embedding_bf16.rows;
+        bf16_pack_ms += result->embedding_bf16_pack_ms;
+        bf16_pack_bytes += result->embedding_bf16_pack_bytes;
+        bf16_pack_memcpy_runs += result->embedding_bf16_pack_memcpy_runs;
     }
 
     if (binary_response) {
@@ -6364,6 +6459,27 @@ std::unique_ptr<server_res_generator> server_routes::handle_embedding_layers_imp
                 }
             }
         };
+        auto append_bf16_matrix = [&](std::string & out, const server_task_result_embd & result,
+                                      const server_task_result_embd::bf16_matrix & matrix) {
+            if (!result.embedding_bf16_arena || matrix.offset + matrix.size() > result.embedding_bf16_arena->size()) {
+                throw std::runtime_error("BF16 embedding matrix exceeds its owning arena");
+            }
+            const uint16_t * data = result.embedding_bf16_arena->data() + matrix.offset;
+            append_u32(out, matrix.rows);
+            if (binary_contiguous_response) {
+                append_u32(out, matrix.cols);
+                if (!matrix.empty()) {
+                    append_bytes(out, data, matrix.size() * sizeof(uint16_t));
+                }
+                return;
+            }
+            for (uint32_t row = 0; row < matrix.rows; ++row) {
+                append_u32(out, matrix.cols);
+                if (matrix.cols > 0) {
+                    append_bytes(out, data + (size_t) row * matrix.cols, (size_t) matrix.cols * sizeof(uint16_t));
+                }
+            }
+        };
 
         const size_t output_tokens = output_tokens_for_log;
         const size_t element_size = binary_bf16_response ? sizeof(uint16_t) : sizeof(float);
@@ -6395,12 +6511,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_embedding_layers_imp
             append_i32(payload, result->index);
             append_i32(payload, result->n_tokens);
             if (include_final) {
-                append_matrix(payload, result->embedding);
+                if (binary_bf16_response && !result->embedding_bf16.empty()) {
+                    append_bf16_matrix(payload, *result, result->embedding_bf16);
+                } else {
+                    append_matrix(payload, result->embedding);
+                }
             }
             append_u32(payload, (uint32_t) result->embedding_layers.size());
             for (const auto & layer : result->embedding_layers) {
                 append_i32(payload, layer.layer);
-                append_matrix(payload, layer.embedding);
+                if (binary_bf16_response && !layer.embedding_bf16.empty()) {
+                    append_bf16_matrix(payload, *result, layer.embedding_bf16);
+                } else {
+                    append_matrix(payload, layer.embedding);
+                }
             }
         }
 
@@ -6409,19 +6533,32 @@ std::unique_ptr<server_res_generator> server_routes::handle_embedding_layers_imp
         const int64_t t_serialize_end_ms = ggml_time_ms();
         const int64_t total_ms = t_serialize_end_ms - t_request_start_ms;
         if (server_should_log_embedding_layers_profile(all_results.results.size(), total_ms)) {
-            SRV_INF("embedding_layers request prompts=%zu layers=%zu max_tokens=%d input_tokens=%zu truncated_tokens=%zu truncated_prompts=%zu response_format=%s tokenize_ms=%lld\n",
-                    all_results.results.size(), layer_indices.size(), max_tokens,
-                    input_tokens_after_truncation,
-                    input_tokens_before_truncation - input_tokens_after_truncation,
-                    truncated_prompts, response_format, (long long) tokenize_ms);
-            SRV_INF("embedding_layers profile prompts=%zu layers=%zu tokens=%zu response_format=%s post_ms=%lld wait_ms=%lld serialize_ms=%lld total_ms=%lld payload_bytes=%zu reserve_bytes=%zu\n",
-                    all_results.results.size(), layer_indices.size(), output_tokens,
-                    response_format,
-                    (long long) (t_post_end_ms - t_post_start_ms),
-                    (long long) (t_wait_end_ms - t_wait_start_ms),
-                    (long long) (t_serialize_end_ms - t_serialize_start_ms),
-                    (long long) total_ms,
-                    payload.size(), estimated_payload_bytes);
+            const auto [arena_pool_hits, arena_pool_misses] = ctx_server.get_embedding_bf16_arena_pool_counts();
+            SRV_INF(
+                "embedding_layers request prompts=%zu layers=%zu max_tokens=%d input_tokens=%zu truncated_tokens=%zu "
+                "truncated_prompts=%zu response_format=%s tokenize_ms=%lld\n",
+                all_results.results.size(), layer_indices.size(), max_tokens,
+                input_tokens_after_truncation,
+                input_tokens_before_truncation - input_tokens_after_truncation,
+                truncated_prompts, response_format, (long long) tokenize_ms);
+            SRV_INF(
+                "embedding_layers profile timestamp_ns=%lld prompts=%zu layers=%zu tokens=%zu response_format=%s "
+                "post_ms=%lld "
+                "wait_ms=%lld pack_ms=%llu pack_bytes=%llu pack_memcpy_runs=%llu serialize_ms=%lld total_ms=%lld "
+                "payload_bytes=%zu reserve_bytes=%zu arena_pool_hits=%llu "
+                "arena_pool_misses=%llu\n",
+                (long long) server_system_time_ns(),
+                all_results.results.size(), layer_indices.size(), output_tokens,
+                response_format,
+                (long long) (t_post_end_ms - t_post_start_ms),
+                (long long) (t_wait_end_ms - t_wait_start_ms),
+                (unsigned long long) bf16_pack_ms,
+                (unsigned long long) bf16_pack_bytes,
+                (unsigned long long) bf16_pack_memcpy_runs,
+                (long long) (t_serialize_end_ms - t_serialize_start_ms),
+                (long long) total_ms,
+                payload.size(), estimated_payload_bytes, (unsigned long long) arena_pool_hits,
+                (unsigned long long) arena_pool_misses);
         }
         res->data = std::move(payload);
         return res;
@@ -6469,26 +6606,39 @@ std::unique_ptr<server_res_generator> server_routes::handle_embedding_layers_imp
     } else {
         root.push_back({"object", "embedding_layers_batch"});
         root.push_back({"data",   data});
-        }
-        const int64_t t_json_end_ms = ggml_time_ms();
-        const int64_t total_ms = t_json_end_ms - t_request_start_ms;
-        if (server_should_log_embedding_layers_profile(all_results.results.size(), total_ms)) {
-            const std::string payload = root.dump();
-            SRV_INF("embedding_layers request prompts=%zu layers=%zu max_tokens=%d input_tokens=%zu truncated_tokens=%zu truncated_prompts=%zu response_format=%s tokenize_ms=%lld\n",
-                    all_results.results.size(), layer_indices.size(), max_tokens,
-                    input_tokens_after_truncation,
-                    input_tokens_before_truncation - input_tokens_after_truncation,
-                    truncated_prompts, response_format, (long long) tokenize_ms);
-        SRV_INF("embedding_layers profile prompts=%zu layers=%zu tokens=%zu response_format=%s post_ms=%lld wait_ms=%lld serialize_ms=%lld total_ms=%lld payload_bytes=%zu reserve_bytes=%zu\n",
-                all_results.results.size(), layer_indices.size(), output_tokens_for_log,
-                response_format,
-                (long long) (t_post_end_ms - t_post_start_ms),
-                    (long long) (t_wait_end_ms - t_wait_start_ms),
-                    (long long) (t_json_end_ms - t_wait_end_ms),
-                    (long long) total_ms,
-                    payload.size(), (size_t) 0);
-        }
-        res->ok(root);
+    }
+
+    const int64_t t_json_end_ms = ggml_time_ms();
+    const int64_t total_ms = t_json_end_ms - t_request_start_ms;
+    if (server_should_log_embedding_layers_profile(all_results.results.size(), total_ms)) {
+        const std::string payload = root.dump();
+        SRV_INF(
+            "embedding_layers request prompts=%zu layers=%zu max_tokens=%d input_tokens=%zu truncated_tokens=%zu "
+            "truncated_prompts=%zu response_format=%s tokenize_ms=%lld\n",
+            all_results.results.size(), layer_indices.size(), max_tokens,
+            input_tokens_after_truncation,
+            input_tokens_before_truncation - input_tokens_after_truncation,
+            truncated_prompts, response_format, (long long) tokenize_ms);
+        const auto [arena_pool_hits, arena_pool_misses] = ctx_server.get_embedding_bf16_arena_pool_counts();
+        SRV_INF(
+            "embedding_layers profile timestamp_ns=%lld prompts=%zu layers=%zu tokens=%zu response_format=%s "
+            "post_ms=%lld wait_ms=%lld pack_ms=%llu pack_bytes=%llu pack_memcpy_runs=%llu serialize_ms=%lld "
+            "total_ms=%lld payload_bytes=%zu reserve_bytes=%zu "
+            "arena_pool_hits=%llu arena_pool_misses=%llu\n",
+            (long long) server_system_time_ns(),
+            all_results.results.size(), layer_indices.size(), output_tokens_for_log,
+            response_format,
+            (long long) (t_post_end_ms - t_post_start_ms),
+            (long long) (t_wait_end_ms - t_wait_start_ms),
+            (unsigned long long) bf16_pack_ms,
+            (unsigned long long) bf16_pack_bytes,
+            (unsigned long long) bf16_pack_memcpy_runs,
+            (long long) (t_json_end_ms - t_wait_end_ms),
+            (long long) total_ms,
+            payload.size(), (size_t) 0, (unsigned long long) arena_pool_hits,
+            (unsigned long long) arena_pool_misses);
+    }
+    res->ok(root);
     return res;
 }
 
